@@ -108,7 +108,7 @@
 
 ### Option 1: Windows Installer (Recommended)
 
-Download the latest NSIS installer from [GitHub Releases](https://github.com/whisperia6/lumina/releases/latest) (current: `v1.4.0` — [Lumina-1.4.0-Setup.exe](https://github.com/whisperia6/lumina/releases/download/v1.4.0/Lumina-1.4.0-Setup.exe)):
+Download the latest NSIS installer from [GitHub Releases](https://github.com/whisperia6/lumina/releases/latest) (current: `v1.5.0` — [Lumina-1.5.0-Setup.exe](https://github.com/whisperia6/lumina/releases/download/v1.5.0/Lumina-1.5.0-Setup.exe)):
 - Supports custom install directory, instant startup, and preserves user settings on uninstall.
 
 ### Option 2: Run from Source (Node.js 22+)
@@ -191,4 +191,4 @@ npm test
 
 - Released under the [MIT License](LICENSE).
 - Scene rendering is powered by **WebWallGL 3.1.0**; see [third-party notices](bridge-runtime/vendor/webwallgl/NOTICE.md) for upstream credits and licenses.
-- Additional docs: [Runtime Guide](bridge-runtime/README.md) · [Web API](docs/WEB_API.md) · [v1.4.0 Release Notes](docs/RELEASE_1.4.0.md).
+- Additional docs: [Runtime Guide](bridge-runtime/README.md) · [Web API](docs/WEB_API.md) · [v1.5.0 Release Notes](docs/RELEASE_1.5.0.md).
