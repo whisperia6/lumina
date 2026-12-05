@@ -293,7 +293,12 @@ async function main() {
     }
     if (failed.length && (!allowPartial || !applied.length)) throw failed[0].error;
     for (const { error, hostType } of failed) console.error(`未能同步到 ${hostDisplayName(hostType)}：${error.message}`);
-    return applied[0] || deferred[0] || detached[0] || { ok: true, status: "preview-only" };
+    const hostSync = results.map((result, index) => ({
+      hostType: entries[index].hostType,
+      status: result.status === "rejected" ? "failed"
+        : result.value.applied > 0 ? "updated" : result.value.deferred > 0 ? "deferred" : "detached",
+    }));
+    return { ...(applied[0] || deferred[0] || detached[0] || { ok: true, status: "preview-only" }), hostSync };
   };
 
   const ensureInjector = async ({ hostType, port, adaptive }) => {
@@ -361,6 +366,7 @@ async function main() {
     publicDir,
     configStore,
     media,
+    getInjectionStatus: runtimeState,
     onAuthorProperties: async ({ operation, project, values }) => {
       if (sharedNativeDelivery) return sharedNativeDelivery.properties(project.id, operation === "apply" ? values : null);
       const results = await settleAll(activeInjectors(), ({ injector }) => {

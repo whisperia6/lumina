@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { normalizePlaylists, parseWEPlaylists, playlistCandidates, PLAYLIST_LIMITS } from './playlists.mjs';
+import { recordSelectionUsage } from './config-store.mjs';
+import { eligibleProjects } from './library-policy.mjs';
 
 function invalid(message, statusCode = 400) { return Object.assign(new Error(message), { statusCode }); }
 /** One server-owned scheduler; every choice uses the existing config/apply path. */
@@ -27,6 +29,12 @@ export class PlaylistController {
   }
   status() { return { state: this.#state, error: this.#error, failedIds: [...this.#failed], nextId: this.#planned?.id ?? null }; }
   resetFailures() { this.#failed.clear(); this.#error = null; this.#planned = null; }
+  clearPreviewSelection() { this.#previewSelection = null; }
+  #candidates(projects, config, allowLibrary = false) {
+    const candidates = allowLibrary && !config.playlists.activeId
+      ? eligibleProjects(projects, config).filter((project) => project.type !== 'application') : playlistCandidates(projects, config);
+    return candidates.filter((project) => !this.#failed.has(project.id));
+  }
   #signature(config, candidates) {
     return JSON.stringify([config.selectedId, config.playlists.activeId, config.playlists.order, candidates.map((project) => project.id)]);
   }
@@ -72,48 +80,66 @@ export class PlaylistController {
     }, delay);
     this.#timer.unref?.();
   }
-  next() { return this.#enqueue(async () => { await this.#tick(true); await this.#refresh(); return this.#store.get(); }); }
+  next({ allowLibrary = false } = {}) {
+    return this.#enqueue(async () => {
+      const switched = await this.#tick(true, allowLibrary);
+      const state = this.#state;
+      await this.#refresh();
+      if (allowLibrary && !switched) {
+        throw invalid(`tray_next_${state === 'paused' || state === 'busy' ? state : 'unavailable'}`, 409);
+      }
+      return this.#store.get();
+    });
+  }
   reportFailure({ selectedId, revision } = {}) {
     return this.#enqueue(async () => {
       const config = await this.#store.get();
       const selection = this.#previewSelection;
       if (!Number.isSafeInteger(revision) || revision !== this.#store.revision
-        || !selection || selectedId !== selection.id || config.selectedId !== selectedId) {
+        || !selection || selection.selectionRevision !== this.#store.selectionRevision
+        || selectedId !== selection.id || config.selectedId !== selectedId) {
         throw invalid('选择已更新或并非轮播候选，忽略过期媒体反馈', 409);
       }
-      const candidates = playlistCandidates(await this.#projects(), config);
+      const candidates = this.#candidates(await this.#projects(), config, selection.allowLibrary);
       if (!candidates.some((p) => p.id === selectedId)) throw invalid('候选已经失效', 409);
       const previousId = candidates.some((p) => p.id === selection.previousId && !this.#failed.has(p.id))
         ? selection.previousId : null;
+      const lastUsedAtById = { ...config.library.lastUsedAtById };
+      if (selection.previousUsedAt === undefined) delete lastUsedAtById[selectedId];
+      else lastUsedAtById[selectedId] = selection.previousUsedAt;
       // The store guard is checked inside its write queue, including writes arriving during awaits.
-      const rollback = await this.#store.set({ selectedId: previousId }, { ifRevision: revision });
-      const rollbackRevision = this.#store.revision;
+      const rollback = await this.#store.set({ selectedId: previousId, library: { lastUsedAtById } },
+        { ifRevision: revision, ifSelectionRevision: selection.selectionRevision, withSelectionRevision: true });
       this.#failed.add(selectedId);
       this.#error = '候选媒体解码失败；已保留旧画面并跳过，可重新扫描后重试';
       this.#previewSelection = null;
-      await this.#apply(rollback, { selectedId: previousId });
-      if (this.#store.revision === rollbackRevision) await this.#tick(true);
+      if (this.#store.selectionRevision !== rollback.selectionRevision) return this.#store.get();
+      await this.#apply(rollback.config, { selectedId: previousId });
+      if (this.#store.selectionRevision === rollback.selectionRevision) await this.#tick(true, selection.allowLibrary);
       await this.#refresh();
       return this.#store.get();
     });
   }
-  async #tick(manual = false) {
+  async #tick(manual = false, allowLibrary = false) {
     if (this.#closed || this.#busy()) { this.#state = 'busy'; return; }
+    let expectedSelectionRevision = this.#store.selectionRevision;
     let config = await this.#store.get();
     if (!manual && !config.playlists.enabled) return;
     if (!config.effects.playing) { this.#state = 'paused'; return; }
     const projects = await this.#projects();
     const originalId = config.selectedId;
-    let candidates = playlistCandidates(projects, config).filter((p) => !this.#failed.has(p.id));
+    let candidates = this.#candidates(projects, config, allowLibrary);
     const available = await Promise.all(candidates.map(async (p) => {
       try { return await this.#available(p); } catch { return false; }
     }));
     candidates.forEach((p, index) => { if (!available[index]) this.#failed.add(p.id); });
     // Recheck policy/user changes after filesystem awaits, not just at the timer's start.
     config = await this.#store.get();
-    if (this.#closed || this.#busy() || config.selectedId !== originalId || !config.effects.playing) return;
-    candidates = playlistCandidates(projects, config).filter((p) => !this.#failed.has(p.id));
-    if (candidates.length < 2) { this.#state = 'insufficient'; return; }
+    if (this.#closed || this.#busy() || this.#store.selectionRevision !== expectedSelectionRevision || !config.effects.playing) return;
+    candidates = this.#candidates(projects, config, allowLibrary);
+    if (candidates.length < 2 && !(allowLibrary && candidates.some((p) => p.id !== originalId))) {
+      this.#state = 'insufficient'; return;
+    }
     const planned = this.#planned?.signature === this.#signature(config, candidates) ? this.#planned.id : null;
     const choices = this.#choices(config, candidates, !planned);
     const plannedIndex = choices.findIndex((project) => project.id === planned);
@@ -124,24 +150,35 @@ export class PlaylistController {
       const latest = await this.#store.get();
       if (latest.selectedId !== originalId || !latest.effects.playing
         || (!manual && !latest.playlists.enabled)) return;
-      let appliedRevision;
+      let appliedSelectionRevision;
       try {
-        const next = await this.#store.set({ selectedId: project.id }, { ifRevision: expectedRevision });
-        appliedRevision = this.#store.revision;
-        this.#previewSelection = { id: project.id, previousId: originalId };
+        const { config: next, selectionRevision } = await this.#store.set({ selectedId: project.id },
+          { ifRevision: expectedRevision, ifSelectionRevision: expectedSelectionRevision, withSelectionRevision: true });
+        appliedSelectionRevision = selectionRevision;
+        if (this.#store.selectionRevision !== selectionRevision) return;
+        this.#previewSelection = null;
         await this.#apply(next, { selectedId: project.id });
+        const { recorded } = await recordSelectionUsage(this.#store, project.id, selectionRevision);
+        if (!recorded || this.#store.selectionRevision !== selectionRevision) return;
+        this.#previewSelection = { id: project.id, previousId: originalId, selectionRevision,
+          previousUsedAt: next.library.lastUsedAtById[project.id], allowLibrary };
         this.#state = 'running';
-        return;
+        return true;
       } catch (error) {
-        if (error.statusCode === 409) return;
+        if (appliedSelectionRevision === undefined) {
+          if (error.statusCode === 409) return;
+          throw error;
+        }
+        if (this.#store.selectionRevision !== appliedSelectionRevision) return;
+        let rollback;
+        try { rollback = await this.#store.set({ selectedId: originalId },
+          { ifSelectionRevision: appliedSelectionRevision, withSelectionRevision: true }); }
+        catch (error) { if (error.statusCode === 409) return; throw error; }
+        expectedSelectionRevision = rollback.selectionRevision;
+        if (this.#store.selectionRevision !== expectedSelectionRevision) return;
         this.#failed.add(project.id);
         this.#error = '候选媒体不可用或宿主切换失败；已跳过，可重新扫描后重试';
-        const latest = await this.#store.get();
-        if (latest.selectedId !== project.id || this.#store.revision !== appliedRevision) return;
-        let rollback;
-        try { rollback = await this.#store.set({ selectedId: originalId }, { ifRevision: appliedRevision }); }
-        catch (error) { if (error.statusCode === 409) return; throw error; }
-        try { await this.#apply(rollback, { selectedId: originalId }); }
+        try { await this.#apply(rollback.config, { selectedId: originalId }); }
         catch { this.#state = 'error'; return; }
       }
     }

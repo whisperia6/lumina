@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { workbenchI18n } from '../test-support/desktop-ui.mjs';
 const source = await readFile(new URL('../bridge-runtime/public/app.js', import.meta.url), 'utf8');
 const html = await readFile(new URL('../bridge-runtime/public/index.html', import.meta.url), 'utf8');
 const code = source.slice(source.indexOf('  const videoTasks ='), source.indexOf('  async function loadLibraryDirectory'));
@@ -10,7 +11,8 @@ function fixture(handler) {
     ({ dataset: { video: name }, type: ['faststart', 'useOptimized'].includes(name) ? 'checkbox' : 'number' }));
   const calls = [], state = { selectedId: 'video', config: { video: { faststart: true, useOptimized: false, fpsCap: 30, encoder: 'auto' } } };
   const get = key => { if (!nodes.has(key)) nodes.set(key, { textContent: '', disabled: false, value: '', open: true }); return nodes.get(key); };
-  const context = vm.createContext({ state, document: { hidden: false, activeElement: null }, $: get, $$: () => controls,
+  const { t, paint } = workbenchI18n();
+  const context = vm.createContext({ state, t, paint, document: { hidden: false, activeElement: null }, $: get, $$: () => controls,
     currentProject: () => ({ id: state.selectedId, type: 'video', eligible: true }),
     api: async (route, options) => { calls.push([route, options]); return handler ? handler(route, options) : route === 'cache'
       ? { actualDirectory: 'D:\\actual', configuredDirectory: 'E:\\saved', environmentOverride: true, busy: false, job: null }
@@ -18,7 +20,7 @@ function fixture(handler) {
     persistConfig: async patch => { calls.push(['save', patch]); state.config.video = patch.video; },
     loadInventory: async () => calls.push(['inventory']), showProjectMedia: async () => calls.push(['preview']),
     toast: value => calls.push(['toast', value]),
-    setSaveState: (status, message) => calls.push(['saveState', status, message]),
+    setSaveState: (status, message) => calls.push(['saveState', status, typeof message === 'function' ? message() : message]),
   });
   vm.runInContext(code, context); return { context, nodes, calls, state, controls, get };
 }

@@ -1,10 +1,13 @@
 (() => {
   if (window.parent === window) return;
 
+  const i18n = window.cwbWorkbenchI18n;
+  const { t, paint } = i18n;
   const CHANNEL = "cwb-control";
   const DESKTOP_RENDERER_ORIGIN = "cwb-desktop://shell";
   const CONFIG_QUIET_MS = 360;
   const FLUSH_TIMEOUT_MS = 5_000;
+  const SELECTION_FLUSH_TIMEOUT_MS = 175_000;
   const DESKTOP_REQUEST_TIMEOUT_MS = 190_000;
   const pendingWrites = new Set();
   const desktopRequests = new Map();
@@ -12,6 +15,36 @@
   let requestSequence = 0;
   let latestDesktopState = null;
   let updateVersion = null;
+  let startupSaving = false;
+  let startupSaveError = false;
+
+  function renderStartupSettings(state) {
+    const card = document.querySelector("#desktopStartupCard");
+    if (!card || !state) return;
+    const login = card.querySelector("#launchAtLoginToggle");
+    const shortcut = card.querySelector("#nextWallpaperHotkeySelect");
+    const status = card.querySelector("#nextWallpaperHotkeyStatus");
+    card.hidden = false;
+    login.checked = state.launchAtLogin === true;
+    shortcut.value = state.shortcuts?.nextWallpaper || "";
+    login.disabled = shortcut.disabled = startupSaving;
+    status.dataset.status = startupSaveError ? "error" : state.hotkeyStatus;
+    const keys = { idle: "hotkeyIdle", active: "hotkeyActive", conflict: "hotkeyConflict", error: "desktopStartupSaveFailed" };
+    paint(status, "textContent", () => t(keys[status.dataset.status] || "hotkeyIdle"));
+  }
+
+  async function saveStartupSettings(patch) {
+    if (startupSaving) return;
+    startupSaving = true;
+    startupSaveError = false;
+    renderStartupSettings({ ...latestDesktopState.desktopStartup, ...("launchAtLogin" in patch ? patch : { shortcuts: patch }) });
+    try { startupSaveError = (await requestDesktop("set-startup-settings", patch))?.ok !== true; }
+    catch { startupSaveError = true; }
+    finally {
+      startupSaving = false;
+      renderStartupSettings(latestDesktopState.desktopStartup);
+    }
+  }
 
   function renderUpdateState(state) {
     const pill = document.querySelector("#desktopUpdatePill");
@@ -20,7 +53,7 @@
       && /^\d+\.\d+\.\d+$/.test(state.version) ? state.version : null;
     if (!pill || !open) return;
     pill.hidden = !updateVersion;
-    open.textContent = updateVersion ? `发现新版 v${updateVersion}` : "";
+    paint(open, "textContent", () => updateVersion ? t("updateAvailable", { version: updateVersion }) : "");
   }
 
   function notify(type, detail = {}) {
@@ -59,26 +92,31 @@
     const target = event.target;
     if (!(target instanceof Element)) return;
     if (!target.closest(
-      ".wallpaper-card,.asset-controls,#libraryTools,#playlistTools,#authorPropertiesPanel,[data-effect],[data-media],[data-video],#engineFallbackSelect,#importWallpapersButton,#importWallpapersInput,#brightnessRange,#darknessRange,#blurRange,#saturationRange,#fitSelect,#playbackToggle,#resetEffectsButton",
+      ".wallpaper-card,.asset-controls,#libraryTools,#playlistTools,#authorPropertiesPanel,[data-effect],[data-glass-style],[data-library-flag],[data-media],[data-video],#engineFallbackSelect,#importWallpapersButton,#importWallpapersInput,#brightnessRange,#darknessRange,#blurRange,#saturationRange,#fitSelect,#playbackToggle,#resetEffectsButton",
     )) return;
     lastMutationAt = Date.now();
     notify("dirty");
   }
 
   async function waitForConfigQuiet() {
-    const deadline = Date.now() + FLUSH_TIMEOUT_MS;
-    while (Date.now() < deadline) {
+    const selectionDeadline = Date.now() + SELECTION_FLUSH_TIMEOUT_MS;
+    let deadline = Date.now() + FLUSH_TIMEOUT_MS;
+    while (Date.now() < selectionDeadline) {
+      const selection = window.__cwbWallpaperSelection;
+      if (selection?.pending) deadline = Date.now() + FLUSH_TIMEOUT_MS;
+      else if (selection?.error) throw new Error(t(selection.error));
+      else if (Date.now() >= deadline) break;
       const quietFor = Date.now() - lastMutationAt;
-      if (pendingWrites.size === 0 && !window.__cwbPlaylistBusy && !window.__cwbAuthorPropertiesBusy && quietFor >= CONFIG_QUIET_MS) {
+      if (!selection?.pending && pendingWrites.size === 0 && !window.__cwbPlaylistBusy && !window.__cwbAuthorPropertiesBusy && quietFor >= CONFIG_QUIET_MS) {
         const saveIndicator = document.querySelector("#saveIndicator");
         if (saveIndicator?.classList.contains("is-error")) {
-          throw new Error("壁纸设置保存失败，请重试后再应用");
+          throw new Error(t("saveBeforeApply"));
         }
         if (!saveIndicator?.classList.contains("is-saving")) return;
       }
       await new Promise((resolve) => window.setTimeout(resolve, 40));
     }
-    throw new Error("壁纸设置保存超时，请确认控制页没有显示“保存失败”");
+    throw new Error(t("applySaveTimeout"));
   }
 
   function requestDesktop(action, payload = {}) {
@@ -86,8 +124,8 @@
     const response = new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         desktopRequests.delete(requestId);
-        reject(new Error("桌面操作等待超时，详情请查看本地日志"));
-      }, DESKTOP_REQUEST_TIMEOUT_MS);
+        reject(new Error(t("desktopRequestTimeout")));
+      }, DESKTOP_REQUEST_TIMEOUT_MS + (action === "apply" ? SELECTION_FLUSH_TIMEOUT_MS : 0));
       desktopRequests.set(requestId, { resolve, reject, timer });
     });
     notify("desktop-request", { requestId, action, payload });
@@ -131,25 +169,31 @@
   function syncTargetCopy(selectedId, disabled = Boolean(latestDesktopState?.busy)) {
     const elements = controls();
     const hostName = hostDisplayLabel(selectedInstallation(selectedId));
-    if (elements.heading) elements.heading.textContent = `应用到 ${hostName}`;
+    if (elements.heading) paint(elements.heading, "textContent", () => t("applyToHost", { host: hostName }));
     const applyLabel = elements.apply?.querySelector("span");
-    if (applyLabel) applyLabel.textContent = disabled ? "正在处理" : `应用到 ${hostName}`;
+    const fullLabel = () => disabled ? t("desktopProcessing") : t("applyToHost", { host: hostName });
+    if (applyLabel) paint(applyLabel, "textContent", () => disabled || i18n.current() === "zh-CN" ? fullLabel() : t("applyShort"));
+    paint(elements.apply, "title", fullLabel);
+    paint(elements.apply, "ariaLabel", fullLabel);
   }
 
   function setStatus(message, tone = "idle") {
     const element = controls().status;
     if (!element) return;
-    element.textContent = message;
+    paint(element, "textContent", message);
     element.dataset.tone = tone;
   }
 
   function installationLabel(installation) {
-    const running = installation.isRunning ? " · 正在运行" : "";
-    return `${installation.label} · ${installation.version}${running}`;
+    const running = installation.isRunning ? t("runningTargetSuffix") : "";
+    const label = i18n.current() === "en-US" ? installation.englishLabel ?? installation.label : installation.label;
+    const version = installation.version === "未知" ? t("unknownVersion") : installation.version;
+    return `${label} · ${version}${running}`;
   }
 
   function renderDesktopState(state) {
     latestDesktopState = state;
+    renderStartupSettings(state.desktopStartup);
     window.cwbWorkbenchTheme?.restore(state.workbenchTheme);
     const elements = controls();
     if (!elements.bar) return;
@@ -160,13 +204,13 @@
     if (!state.installations?.length) {
       const option = document.createElement("option");
       option.value = "";
-      option.textContent = "未检测到 Codex / Antigravity，请选择本地 EXE";
+      paint(option, "textContent", () => t("noTargetExe"));
       elements.installation.append(option);
     } else {
       for (const installation of state.installations) {
         const option = document.createElement("option");
         option.value = installation.id;
-        option.textContent = installationLabel(installation);
+        paint(option, "textContent", () => installationLabel(installation));
         option.title = installation.path;
         elements.installation.append(option);
       }
@@ -174,7 +218,7 @@
     }
     elements.port.value = String(state.port ?? rememberedPort(currentValue));
     elements.adaptive.checked = state.adaptive !== false;
-    setStatus(state.feedback || "选择壁纸后应用到目标应用", state.feedbackTone || "idle");
+    setStatus(state.feedback || (() => t("applyTip")), state.feedbackTone || "idle");
 
     const disabled = Boolean(state.busy);
     elements.installation.disabled = disabled;
@@ -202,16 +246,23 @@
       if (action === "apply") {
         const owner = latestDesktopState?.activeInjectionTargets?.find(({ installationId, port, reconcilePending }) =>
           reconcilePending !== true && port === payload.port && installationId !== payload.installationId);
-        if (owner) throw new Error(`CDP 端口 ${payload.port} 已被 ${hostDisplayLabel(owner)} 占用，请为当前安装选择不同的端口`);
+        if (owner) {
+          const message = () => t("portOccupied", { port: payload.port, host: hostDisplayLabel(owner) });
+          setStatus(message, "error");
+          return { ok: false, message: message() };
+        }
       }
       const result = await requestDesktop(action, payload);
-      if (!result?.ok && !result?.canceled) setStatus(result?.message || "操作失败", "error");
+      if (!result?.ok && !result?.canceled) setStatus(result?.message || (() => t("operationFailed")), "error");
       if (result?.ok && !result?.canceled && (action === "apply" || action === "restore")) {
+        const hostNames = result.activeHosts?.length
+          ? result.activeHosts.map(({ hostType }) => hostDisplayLabel({ hostType }))
+          : [hostDisplayLabel(selectedInstallation(payload?.installationId))];
         window.dispatchEvent(new CustomEvent("cwb-desktop-injection-change", {
           detail: {
             injected: result.injectorActive ?? action === "apply",
-            hostName: result.activeHosts?.map(({ hostType }) => hostDisplayLabel({ hostType })).join("、")
-              || hostDisplayLabel(selectedInstallation(payload?.installationId)),
+            hostNames,
+            hostName: hostNames.join(t("listSeparator")),
           },
         }));
       }
@@ -232,6 +283,15 @@
     }
     if (message.type === "update-state") {
       renderUpdateState(message.state);
+      return;
+    }
+    if (message.type === "desktop-feedback") {
+      setStatus(message.feedback, message.feedbackTone);
+      return;
+    }
+    if (message.type === "desktop-locale") {
+      i18n.restore(message.resolvedLocale, message.locale);
+      if (message.saved === false) setStatus(() => t("localeSaveFailed"), "error");
       return;
     }
     if (message.type === "desktop-response" && typeof message.requestId === "string") {
@@ -258,6 +318,9 @@
     const theme = event.detail?.theme;
     if (theme === "light" || theme === "dark") notify("workbench-theme", { theme });
   });
+  window.addEventListener("cwb-workbench-locale-change", event => {
+    notify("workbench-locale", { locale: event.detail.locale });
+  });
   document.addEventListener("change", markMutation, true);
   document.addEventListener("click", markMutation, true);
   document.documentElement.dataset.cwbDesktopEmbedded = "true";
@@ -269,12 +332,19 @@
   window.addEventListener("DOMContentLoaded", () => {
     const elements = controls();
     elements.bar.hidden = false;
+    document.querySelector("#launchAtLoginToggle")?.addEventListener("change", ({ target }) => {
+      void saveStartupSettings({ launchAtLogin: target.checked });
+    });
+    document.querySelector("#nextWallpaperHotkeySelect")?.addEventListener("change", ({ target }) => {
+      void saveStartupSettings({ nextWallpaper: target.value });
+    });
     elements.installation.addEventListener("change", () => {
       elements.port.value = String(rememberedPort(elements.installation.value));
       syncTargetCopy(elements.installation.value);
       notify("target-change", currentPayload());
     });
     elements.port.addEventListener("change", () => notify("target-change", currentPayload()));
+    elements.adaptive.addEventListener("change", () => notify("target-change", currentPayload()));
     elements.refresh.addEventListener("click", () => void runControlAction("refresh-installations"));
     elements.choose.addEventListener("click", () => void runControlAction("choose-executable"));
     elements.apply.addEventListener("click", () => void runControlAction("apply", currentPayload()));

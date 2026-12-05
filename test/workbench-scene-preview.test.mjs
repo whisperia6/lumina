@@ -30,6 +30,21 @@ function fixture(options = {}) {
 }
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 
+test('direct GPU Scene accepts 5K ready telemetry and rejects dimensions above 16384', async () => {
+  const f = fixture();
+  await flush();
+  f.send({ sequence: 2, width: 16385 });
+  assert.notEqual(f.node.dataset.cwbScenePhase, 'prepared');
+  f.send({ sequence: 1, width: 5120, height: 2880 });
+  assert.equal(f.node.dataset.cwbScenePhase, 'prepared');
+  await f.slot.ready;
+  f.slot.activate();
+  assert.equal(f.node.dataset.cwbScenePhase, 'ready');
+  assert.equal(f.node.dataset.cwbSceneWidth, '5120');
+  assert.equal(f.node.dataset.cwbSceneHeight, '2880');
+  await f.slot.release();
+});
+
 test('the Scene poster remains through loading and preparation, then leaves after activation fade', async () => {
   let removed = 0, finish;
   const f = fixture({ poster: { remove() { removed++; } } });
@@ -128,8 +143,10 @@ test('Web GPU slot validates the capability-bound HTML entry and accepts only au
   await flush();
   let ready = false; f.slot.ready.then(() => { ready = true; });
   f.send({ phase: 'renderable', source: 'cwb-web', paintFrames: 0 }); await flush(); assert.equal(ready, false);
-  f.send({ phase: 'renderable', source: 'cwb-web', paintFrames: 2, propertiesSupported: true });
+  f.send({ phase: 'renderable', source: 'cwb-web', paintFrames: 2, width: 16385 }); await flush(); assert.equal(ready, false);
+  f.send({ phase: 'renderable', source: 'cwb-web', paintFrames: 2, width: 5120, height: 1440, propertiesSupported: true });
   await f.slot.ready; f.slot.activate();
+  assert.equal(f.slot.stats().width, 5120);
   assert.equal(f.posts.at(-1).body.source, 'cwb-web-control');
   const request = f.slot.authorProperties({ enabled: { type: 'bool' } });
   f.send({ sequence: 2, phase: 'renderable', source: 'cwb-web', paintFrames: 2, propertiesSupported: true,

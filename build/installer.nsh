@@ -22,3 +22,10 @@ Var pid
   ${endIf}
   !insertmacro _CHECK_APP_RUNNING
 !macroend
+
+!macro customUnInstall
+  ${ifNot} ${isUpdated}
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "com.local.codex-wallpaper-desktop"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "com.local.codex-wallpaper-desktop"
+  ${endIf}
+!macroend

@@ -12,11 +12,14 @@ function actions(log) {
   };
 }
 
-test("tray menu exposes the simplified wallpaper workflow", async () => {
+test("tray menu exposes quick playback and the existing wallpaper workflow", async () => {
   const calls = [];
   const template = buildTrayMenuTemplate(actions(calls));
   assert.deepEqual(template.filter(({ label }) => label).map(({ label }) => label), [
     "打开壁纸设置",
+    "暂停壁纸",
+    "下一张壁纸",
+    "收藏壁纸",
     "应用壁纸",
     "恢复官方外观",
     "打开本地日志目录",
@@ -54,7 +57,7 @@ test("tray controller binds menu, double click, notification, and cleanup", asyn
   });
 
   assert.equal(controller.tray.tooltip, "Lumina");
-  assert.equal(builtTemplate.length, 7);
+  assert.equal(builtTemplate.length, 11);
   controller.tray.handlers.get("double-click")();
   await Promise.resolve();
   assert.deepEqual(calls, ["show"]);

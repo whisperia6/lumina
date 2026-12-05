@@ -30,14 +30,7 @@ export function buildBridgeArguments(command, port) {
   throw new Error(`不支持的桥接命令：${command}`);
 }
 
-export async function invokeBridgeAction({
-  controlUrl,
-  action,
-  adaptive,
-  hostType,
-  port,
-  timeoutMs = action === "inject" || action === "retry-engine" ? WALLPAPER_APPLY_REQUEST_TIMEOUT_MS : action === "restore" ? 30_000 : 15_000,
-}) {
+function trustedBridgeUrl(controlUrl) {
   const base = new URL(String(controlUrl || ""));
   if (
     base.protocol !== "http:" ||
@@ -48,6 +41,31 @@ export async function invokeBridgeAction({
   ) {
     throw new Error("壁纸操作地址不是受信任的本机服务");
   }
+  return base;
+}
+
+export async function invokeDesktopPlayback(controlUrl, command) {
+  const base = trustedBridgeUrl(controlUrl);
+  const response = await fetch(new URL("api/desktop-playback", base), {
+    redirect: "error",
+    signal: AbortSignal.timeout(command ? WALLPAPER_APPLY_REQUEST_TIMEOUT_MS : 3000),
+    ...(command && { method: "POST", headers: { "Content-Type": "application/json", Origin: base.origin },
+      body: JSON.stringify(command) }),
+  });
+  const payload = await response.json();
+  if (!response.ok) throw Object.assign(new Error("Desktop playback request failed"), { playbackCode: payload?.error });
+  return payload;
+}
+
+export async function invokeBridgeAction({
+  controlUrl,
+  action,
+  adaptive,
+  hostType,
+  port,
+  timeoutMs = action === "inject" || action === "retry-engine" ? WALLPAPER_APPLY_REQUEST_TIMEOUT_MS : action === "restore" ? 30_000 : 15_000,
+}) {
+  const base = trustedBridgeUrl(controlUrl);
   if (typeof action !== "string" || !action.trim() || action.length > 100) {
     throw new Error("壁纸操作名称无效");
   }

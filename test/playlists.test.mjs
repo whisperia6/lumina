@@ -12,7 +12,21 @@ const projects = [
 const config = () => normalizeConfig({ selectedId: 'a', playlists: { items: [{ id: 'list', name: 'list', ids: ['a', 'b', 'c'] }], activeId: 'list', enabled: true, intervalSeconds: 60 } });
 function fixture(options = {}) {
   let current = config(); const applied = [];
-  const store = { get: () => structuredClone(current), set: async (patch) => { current = mergeConfig(current, patch); return store.get(); } };
+  let revision = 0;
+  let selectionRevision = 0;
+  const store = {
+    get revision() { return revision; },
+    get selectionRevision() { return selectionRevision; },
+    get: () => structuredClone(current),
+    async set(patch, { ifRevision, ifSelectionRevision, selectedAt, advanceRevision = true, withSelectionRevision = false } = {}) {
+      assert.equal(ifRevision ?? revision, revision);
+      assert.equal(ifSelectionRevision ?? selectionRevision, selectionRevision);
+      current = mergeConfig(current, patch, undefined, { selectedAt });
+      if (patch.selectedId !== undefined) selectionRevision++;
+      if (advanceRevision) revision++;
+      return withSelectionRevision ? { config: store.get(), selectionRevision } : store.get();
+    },
+  };
   const controller = new PlaylistController({ configStore: store, getProjects: async () => projects,
     apply: async (next) => { applied.push(next.selectedId); if (options.fail === next.selectedId) throw Error('renderer failed'); },
     available: async (p) => p.id !== options.missing, random: () => 0,
@@ -50,8 +64,13 @@ test('sequential next and random never repeat the current item', async (t) => {
 
 test('missing/decode-failed media are skipped and fewer than two candidates hold', async (t) => {
   const f = fixture({ fail: 'b' }); t.after(() => f.controller.close());
+  const startedAt = Date.now();
   await f.controller.next(); assert.equal(f.store.get().selectedId, 'c');
   assert.ok(f.controller.status().failedIds.includes('b'));
+  assert.deepEqual(f.applied, ['b', 'a', 'c']);
+  const usage = f.store.get().library.lastUsedAtById;
+  assert.deepEqual(Object.keys(usage), ['c']);
+  assert.ok(usage.c >= startedAt);
   const g = fixture({ missing: 'b' }); t.after(() => g.controller.close());
   await g.store.set({ library: { hiddenIds: ['c'] } });
   await g.controller.next(); assert.equal(g.store.get().selectedId, 'a');

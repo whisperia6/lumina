@@ -1,19 +1,24 @@
 /* Isolated static UI verification. Never discovers Codex, starts a bridge or reads daily config. */
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, protocol, session } = require('electron');
+const { build } = require('esbuild');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { pathToFileURL } = require('node:url');
 const http = require('node:http');
+const { registerDesktopRendererScheme, installDesktopRendererProtocol } = require('../src/desktop-renderer-protocol.mjs');
+const { DESKTOP_RENDERER_URL } = require('../bridge-runtime/src/desktop-origin.mjs');
 
 const workspace = path.resolve(__dirname, '..');
 const root = path.join(workspace, 'out', 'settings-ui', `${Date.now()}-${randomUUID().slice(0, 8)}`);
 require('node:fs').mkdirSync(path.join(root, 'profile'), { recursive: true });
 app.setPath('userData', path.join(root, 'profile'));
 app.setPath('sessionData', path.join(root, 'profile'));
+app.commandLine.appendSwitch('lang', 'zh-CN');
 app.setAppLogsPath(path.join(root, 'logs'));
 app.on('window-all-closed', () => {});
+registerDesktopRendererScheme(protocol);
 const report = { scope: 'isolated-static-settings-ui', hostAcceptance: false, steps: [], errors: [] };
 const desktopOnly = process.argv.includes('--desktop-only');
 report.mode = desktopOnly ? 'desktop-theme-persistence' : 'complete';
@@ -44,11 +49,12 @@ async function click(selector) {
 
 async function main() {
   await app.whenReady();
-  // Keep the real markup/styles, but remove all production scripts so no API or host actions run.
+  // Keep markup, styles, and preference scripts. Exclude scripts that call the bridge or host.
   const source = await fs.readFile(path.join(workspace, 'bridge-runtime/public/index.html'), 'utf8');
-  const fixture = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,
-    script => script.includes('src="workbench-theme.js"') ? script.replace('src="workbench-theme.js"',
-      `src="${pathToFileURL(path.join(workspace, 'bridge-runtime/public/workbench-theme.js')).href}"`) : '')
+  const fixture = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, script => {
+    const asset = script.match(/src="(workbench-theme|workbench-i18n)\.js"/);
+    return asset ? script.replace(asset[0], `src="${pathToFileURL(path.join(workspace, 'bridge-runtime/public', asset[1] + '.js')).href}"`) : '';
+  })
     .replace('href="styles.css"', `href="${pathToFileURL(path.join(workspace, 'bridge-runtime/public/styles.css')).href}"`);
   const fixturePath = path.join(root, 'preview.html');
   await fs.writeFile(fixturePath, fixture, { flag: 'wx' });
@@ -90,7 +96,6 @@ async function main() {
     assert.equal(await evaluate(`document.querySelector('#systemLyricsInput').labels.length`), 1);
   });
   await step('checkbox mouse, keyboard, disabled and visible focus behavior', async () => {
-    await click('#systemMediaPanel > summary');
     await click('[data-media="captureAudio"]');
     assert.equal(await evaluate(`document.querySelector('[data-media="captureAudio"]').checked`), true);
     await evaluate(`document.querySelector('[data-media="captureAudio"]').focus()`);
@@ -116,7 +121,6 @@ async function main() {
     assert.ok(rows.every(row => row.y === rows[0].y && row.width > 20));
   });
   await step('video/cache panel shares actions, fields and progress style', async () => {
-    await click('#videoOptimizationPanel > summary');
     await evaluate(`document.querySelector('#videoOptimizationPanel').scrollIntoView({block:'start'})`);
     await capture('settings-video-cache');
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('#videoJobProgress')).height`), '5px');
@@ -176,7 +180,7 @@ async function main() {
     await new Promise(resolve=>setTimeout(resolve,220));
     await settle();
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('#engineFallbackSelect')).appearance`),'none');
-    assert.equal(await evaluate(`getComputedStyle(document.querySelector('.switch')).backgroundColor`),'rgb(24, 26, 31)');
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector('#playbackToggle')).backgroundColor`),'rgb(24, 26, 31)');
     await fs.writeFile(path.join(root,'workbench-light.png'),(await win.webContents.capturePage()).toPNG());
     await capture('settings-light');
     await evaluate(`document.querySelector('#transitionTools').scrollIntoView({block:'start'})`);
@@ -200,9 +204,9 @@ async function main() {
     win.destroy();
     const assets = new Map();
     const desktopFixture = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,
-      script => /src="(?:workbench-theme|electron-host)\.js"/.test(script) ? script : '');
+      script => /src="(?:workbench-theme|workbench-i18n|electron-host)\.js"/.test(script) ? script : '');
     assets.set('', ['text/html; charset=utf-8', desktopFixture]);
-    for (const name of ['styles.css','workbench-theme.js','electron-host.js']) assets.set(name,
+    for (const name of ['styles.css','workbench-theme.js','workbench-i18n.js','electron-host.js']) assets.set(name,
       [name.endsWith('.css')?'text/css':'text/javascript', await fs.readFile(path.join(workspace,'bridge-runtime/public',name),'utf8')]);
     async function fixtureServer() {
       const server=http.createServer((request,response)=>{
@@ -214,21 +218,25 @@ async function main() {
     }
     const firstUrl=await fixtureServer(),secondUrl=await fixtureServer();
     assert.notEqual(new URL(firstUrl).origin,new URL(secondUrl).origin);
-    const shellSource=(await fs.readFile(path.join(workspace,'src/renderer/index.html'),'utf8'))
-      .replace('href="styles.css"',`href="${pathToFileURL(path.join(workspace,'src/renderer/styles.css')).href}"`)
-      .replace('src="renderer-desktop.mjs"',`src="${pathToFileURL(path.join(workspace,'src/renderer/renderer-desktop.mjs')).href}"`);
-    const shellPath=path.join(root,'desktop-preview.html');await fs.writeFile(shellPath,shellSource,{flag:'wx'});
+    const rendererSource = path.join(workspace, 'src/renderer');
+    const rendererRoot = path.join(root, 'desktop-preview');
+    await fs.mkdir(rendererRoot);
+    await Promise.all(['index.html', 'styles.css'].map(name => fs.copyFile(path.join(rendererSource, name), path.join(rendererRoot, name))));
+    await build({ entryPoints: [path.join(rendererSource, 'renderer-desktop.mjs')], bundle: true, format: 'esm',
+      outfile: path.join(rendererRoot, 'renderer-desktop.mjs') });
+    const partition = 'persist:isolated-workbench-theme';
+    await installDesktopRendererProtocol({ protocol: session.fromPartition(partition).protocol, rendererRoot });
     async function desktop(url) {
       const preload=path.join(root,`preload-${new URL(url).port}.cjs`);
       await fs.writeFile(preload,`const {contextBridge}=require('electron');let privilegedCalls=0;
         contextBridge.exposeInMainWorld('cwbDesktop',{
-          getState:async()=>({installations:[{id:'ui-only',label:'隔离界面预览',version:'fixture'}],selectedId:'ui-only',port:9335,adaptive:true}),
-          openControlPanel:async()=>({ok:true,url:${JSON.stringify(url)}}),onTrayAction:()=>{},
+          getState:async()=>({installations:[{id:'ui-only',label:'隔离界面预览',version:'fixture'}],selectedId:'ui-only',port:9335,adaptive:true,resolvedLocale:'zh-CN'}),
+          openControlPanel:async()=>({ok:true,url:${JSON.stringify(url)}}),onTrayAction:()=>{},onUpdateState:()=>{},getUpdateState:async()=>({updateAvailable:false}),
           applyCodex:()=>{privilegedCalls++;throw Error('No host actions permitted');},restore:()=>{privilegedCalls++;throw Error('No host actions permitted');},
           testPrivilegedCalls:()=>privilegedCalls});`,{flag:'wx'});
       win=new BrowserWindow({width:1360,height:1000,show:false,webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,
-        preload,partition:'persist:isolated-workbench-theme',backgroundThrottling:false}});
-      await win.loadFile(shellPath);
+        preload,partition,backgroundThrottling:false}});
+      await win.loadURL(DESKTOP_RENDERER_URL);
       win.webContents.debugger.attach('1.3');
       await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
       const deadline=Date.now()+10000;
@@ -253,10 +261,10 @@ async function main() {
     report.transitionClock='finite-css-transitions-finished-in-hidden-fixture; natural-timing-not-tested';
     await new Promise(resolve=>setTimeout(resolve,50));
     assert.equal(await frame.executeJavaScript(`document.documentElement.dataset.workbenchTheme`),'light');
-    const switchColor=await frame.executeJavaScript(`getComputedStyle(document.querySelector('.switch')).backgroundColor`);
+    const switchColor=await frame.executeJavaScript(`getComputedStyle(document.querySelector('#playbackToggle')).backgroundColor`);
     if(switchColor!=='rgb(24, 26, 31)') report.themeDiagnostics=await frame.executeJavaScript(`({
       theme:document.documentElement.dataset.workbenchTheme,accent:getComputedStyle(document.documentElement).getPropertyValue('--accent'),
-      switchAccent:getComputedStyle(document.querySelector('.switch')).getPropertyValue('--accent'),
+      switchAccent:getComputedStyle(document.querySelector('#playbackToggle')).getPropertyValue('--accent'),
       animations:document.getAnimations().map(a=>({state:a.playState,time:a.currentTime,pending:a.pending}))})`);
     assert.equal(switchColor,'rgb(24, 26, 31)');
     await frame.executeJavaScript(`document.querySelector('#engineFallbackControl').hidden=false;document.querySelector('#engineRetryButton').hidden=false;

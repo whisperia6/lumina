@@ -12,12 +12,15 @@ import { runCodexTakeoverFlow } from "../src/codex-takeover-flow.mjs";
 import { runLaunchAndInjectFlow } from "../src/launch-flow.mjs";
 import { dailyLogFilename, formatLogEntry, sanitizeLogText } from "../src/local-logging.mjs";
 import { createPreviewSession, stopPreviewProcess } from "../src/preview-session.mjs";
+import { hasAnyCodexDebugPort } from "../src/codex-processes.mjs";
 import { DESKTOP_RENDERER_URL } from "../bridge-runtime/src/desktop-origin.mjs";
 import { defaultCdpPort, extractPreservedLaunchArgs, HOST_TYPES, hostDisplayName, hostPortConflict, installationHostType } from "../bridge-runtime/src/host-profiles.mjs";
 import { registerDesktopRendererScheme } from "../src/desktop-renderer-protocol.mjs";
 import { desktopWindowChromeOptions, setWindowChromeTheme } from "../src/window-chrome.mjs";
 import { desktopRendererHarness, embeddedHostHarness, embeddedTargetControls } from "../test-support/desktop-ui.mjs";
 import { checkForUpdates, dismissUpdate, getUpdateState, isAllowedReleaseUrl, normalizeUpdateSettings } from "../src/update-checker.mjs";
+import { desktopText, installationLabelFor, isDesktopLocale, resolveDesktopLocale } from "../src/desktop-i18n.mjs";
+import { createNextWallpaperShortcut, NEXT_WALLPAPER_SHORTCUTS, normalizeDesktopStartupSettings } from "../src/desktop-startup-settings.mjs";
 
 const mainUrl = new URL("../src/main.mjs", import.meta.url);
 const mainSource = (await readFile(mainUrl, "utf8"))
@@ -34,7 +37,29 @@ const installations = [
 ];
 const antigravity = { id: "antigravity", kind: "local", hostType: "antigravity", path: "D:\\fixture-ag\\Antigravity.exe", label: "Antigravity", isRunning: true, processIds: [1003] };
 
-async function harness(context, { acceptance = true, endpointReady = true, autoExit = true, rejectKill = false, actionFailure = false, duringAction = null, nativeCloseDeferred = null, diagnostics = { targets: [] }, detectedInstallations = installations, savedSelectedId = "local", savedPortsByHost, messageBoxResponse = 0, takeoverProcesses = [], duringClose = null, duringWrite = null, endpointOwner, fetchUpdates, savedUpdateSettings } = {}) {
+test("main process persists locale and updates picker, restart confirmation, and tray language", async context => {
+  const f = await harness(context, { acceptance: false, systemLocale: "ja-JP", savedLocale: "zh-CN", endpointReady: false, messageBoxResponse: 1 });
+  assert.equal((await f.ipc("cwb:get-state")).resolvedLocale, "zh-CN");
+  await f.ipc("cwb:choose-executable");
+  assert.equal(f.calls.dialogs.at(-1)[1].title, "选择 Codex 或 Antigravity 可执行文件");
+  await f.ipc("cwb:set-locale", "en-US");
+  assert.equal(JSON.parse(f.calls.writes.at(-1).content).locale, "en-US");
+  assert.deepEqual(f.calls.trayLocales, ["zh-CN", "en-US"]);
+  await f.ipc("cwb:choose-executable");
+  assert.equal(f.calls.dialogs.at(-1)[1].title, "Choose a Codex or Antigravity executable");
+  assert.equal(f.calls.dialogs.at(-1)[1].filters[0].name, "Windows executables");
+  await f.ipc("cwb:apply-codex", { installationId: "local", port: 19335 });
+  assert.equal(f.calls.dialogs.at(-1)[1].title, "Codex is running");
+  assert.deepEqual(copy(f.calls.dialogs.at(-1)[1].buttons), ["Close and continue", "Cancel"]);
+  await assert.rejects(f.ipc("cwb:set-locale", "de-DE"), /Unsupported language/);
+  assert.deepEqual(copy(await f.ipc("cwb:set-locale", null)), { locale: null, resolvedLocale: "en-US" });
+  await f.ipc("cwb:set-locale", "zh-CN");
+  await f.ipc("cwb:apply-codex", { installationId: "local", port: 19335 });
+  assert.equal(f.calls.dialogs.at(-1)[1].title, "Codex 正在运行");
+  assert.deepEqual(copy(f.calls.dialogs.at(-1)[1].buttons), ["关闭并继续", "取消"]);
+});
+
+async function harness(context, { acceptance = true, endpointReady = true, autoExit = true, rejectKill = false, actionFailure = false, duringAction = null, nativeCloseDeferred = null, diagnostics = { targets: [] }, detectedInstallations = installations, savedSelectedId = "local", savedPortsByHost, messageBoxResponse = 0, takeoverProcesses = [], duringClose = null, duringWrite = null, endpointOwner, fetchUpdates, savedUpdateSettings, systemLocale = "zh-CN", savedLocale, savedLaunchArgs, savedStartup, argv = [], packaged = false, osIntegration = false, timers = { setTimeout, clearTimeout } } = {}) {
   const calls = { monitors: [], watchers: [], order: [], forks: [], starts: [], actions: [], launch: [], close: [], owner: [], collect: [], expectedProcess: [], reads: [], writes: [], appends: [], dialogs: [], prevented: [], errors: [], detects: 0, trayDestroyed: 0, nativeHosts: [], nativePeers: [], nativeCloses: 0 };
   const acceptanceRoot = path.join(root, "out", "live-acceptance", "main-flow-fixture");
   const acceptanceContext = acceptance ? {
@@ -54,14 +79,16 @@ async function harness(context, { acceptance = true, endpointReady = true, autoE
   const paths = { userData: path.join(root, "daily-data-must-not-be-used"), temp: path.join(root, "fixture-temp") };
   const app = new EventEmitter();
   Object.assign(app, {
-    isPackaged: false,
+    isPackaged: packaged,
     getAppPath: () => root,
     getVersion: () => "1.3.1",
+    getLocale: () => systemLocale,
     getPath: (name) => paths[name],
     setPath: (name, value) => { calls.order.push(`setPath:${name}`); paths[name] = value; },
     requestSingleInstanceLock: () => { calls.order.push("instance-lock"); return true; },
     whenReady: () => ({ then: (callback) => { readyPromise = Promise.resolve().then(callback); return readyPromise; } }),
     setAppUserModelId: () => {},
+    setLoginItemSettings: (options) => (calls.loginItems ??= []).push(copy(options)),
     quit: () => {
       calls.order.push("app.quit");
       const event = { prevented: false, preventDefault() { this.prevented = true; } };
@@ -81,16 +108,28 @@ async function harness(context, { acceptance = true, endpointReady = true, autoE
     }
     removeMenu() {}
     loadURL(url) { calls.order.push(`loadURL:${url}`); }
-    show() {}
-    hide() { calls.hidden = (calls.hidden || 0) + 1; }
+    show() { this.visible = true; calls.shown = (calls.shown || 0) + 1; }
+    hide() { this.visible = false; calls.hidden = (calls.hidden || 0) + 1; }
+    isVisible() { return this.visible === true; }
     setTitleBarOverlay(value) { (calls.overlays ??= []).push(copy(value)); }
     setBackgroundColor(value) { (calls.backgrounds ??= []).push(value); }
-    focus() {}
+    focus() { calls.focused = (calls.focused || 0) + 1; }
     restore() {}
     isDestroyed() { return false; }
     isMinimized() { return false; }
   }
   const sandbox = createContext({
+    createNextWallpaperShortcut, NEXT_WALLPAPER_SHORTCUTS, normalizeDesktopStartupSettings,
+    globalShortcut: {
+      register: (accelerator, listener) => {
+        (calls.shortcutAttempts ??= []).push(accelerator);
+        if (accelerator.endsWith("Right")) return false;
+        calls.shortcutNext = listener;
+        return true;
+      },
+      unregister: (accelerator) => (calls.shortcutRemoved ??= []).push(accelerator),
+      unregisterAll: () => { calls.shortcutDisposed = true; },
+    },
     app, BrowserWindow: FakeWindow, ipcMain: { handle: (channel, callback) => handlers.set(channel, callback) },
     Menu: {}, nativeImage: {}, session: {}, Tray: {}, shell: {
       openPath: async () => "", openExternal: async url => (calls.external ??= []).push(url),
@@ -99,11 +138,14 @@ async function harness(context, { acceptance = true, endpointReady = true, autoE
     DESKTOP_RENDERER_URL, registerDesktopRendererScheme,
     defaultCdpPort, extractPreservedLaunchArgs, HOST_TYPES, hostDisplayName, hostPortConflict, installationHostType,
     desktopWindowChromeOptions, setWindowChromeTheme,
+    desktopText, installationLabelFor, isDesktopLocale, resolveDesktopLocale,
     installDesktopRendererProtocol: async () => calls.order.push("install-desktop-protocol"),
     createDesktopEngineHost: (options) => {
       calls.nativeHosts.push(options);
       return { attach: (child) => { calls.nativePeers.push(child); }, close: async () => {
-        calls.nativeCloses++; await nativeCloseDeferred; calls.order.push("native.resources-closed");
+        calls.nativeCloses++;
+        await (typeof nativeCloseDeferred === "function" ? nativeCloseDeferred() : nativeCloseDeferred);
+        calls.order.push("native.resources-closed");
       } };
     },
     dialog: {
@@ -133,11 +175,12 @@ async function harness(context, { acceptance = true, endpointReady = true, autoE
         return child;
       },
     },
-    path, fileURLToPath, pathToFileURL, URL, performance, AbortController, setTimeout, clearTimeout,
+    path, fileURLToPath, pathToFileURL, URL, performance, AbortController, ...timers,
     dismissUpdate, getUpdateState, isAllowedReleaseUrl, normalizeUpdateSettings,
     checkForUpdates: options => checkForUpdates({ ...options, fetchImpl: fetchUpdates, now: () => 1000 }),
     runCodexTakeoverFlow,
-    listCodexProcesses: async () => takeoverProcesses,
+    listCodexProcesses: async () => typeof takeoverProcesses === "function" ? takeoverProcesses() : takeoverProcesses,
+    hasAnyCodexDebugPort,
     startCodexProcessMonitor: (options) => {
       const record = { options, stopped: false }; calls.monitors.push(record);
       return { stop: () => { record.stopped = true; } };
@@ -146,14 +189,20 @@ async function harness(context, { acceptance = true, endpointReady = true, autoE
       const record = { options, stopped: false }; calls.watchers.push(record);
       return { start() {}, stop: () => { record.stopped = true; } };
     },
-    process: { platform: "win32", execPath: "C:\\fixture-electron\\electron.exe", resourcesPath: path.join(root, "fixture-resources"),
-      env: { LOCALAPPDATA: path.join(root, "daily-local-app-data"), KEEP_EXISTING: "kept", NODE_ENV: fetchUpdates ? "production" : "test" } },
+    process: { platform: "win32", argv, execPath: "C:\\fixture-electron\\electron.exe", resourcesPath: path.join(root, "fixture-resources"),
+      env: { LOCALAPPDATA: path.join(root, "daily-local-app-data"), KEEP_EXISTING: "kept", NODE_ENV: fetchUpdates || osIntegration ? "production" : "test" } },
     appendFile: async (filePath, content) => calls.appends.push({ filePath, content }),
     mkdir: async () => {},
-    readFile: async (filePath) => { calls.reads.push(filePath); return JSON.stringify({ selectedId: savedSelectedId,
-      port: 19335, portsByHost: savedPortsByHost, adaptive: true, ...savedUpdateSettings }); },
+    readDesktopSettings: async (filePath) => { calls.reads.push(filePath); return { selectedId: savedSelectedId,
+      port: 19335, portsByHost: savedPortsByHost, adaptive: true, locale: savedLocale,
+      preservedLaunchArgs: savedLaunchArgs, ...savedUpdateSettings, ...savedStartup }; },
+    writeDesktopSettings: async (filePath, content) => { calls.writes.push({ filePath, content }); await duringWrite?.(); },
     writeFile: async (filePath, content) => { calls.writes.push({ filePath, content }); await duringWrite?.(); },
     resolveBridgeRoot, resolveBridgeUtilityPath,
+    invokeDesktopPlayback: async (url, command) => {
+      if (command) (calls.playbackCommands ??= []).push({ url, ...copy(command) });
+      return { playing: true, favorites: [] };
+    },
     invokeBridgeAction: async (options) => {
       calls.actions.push(copy(options));
       const result = await duringAction?.(calls, options);
@@ -168,7 +217,7 @@ async function harness(context, { acceptance = true, endpointReady = true, autoE
       return { child, url: controlUrl(options.port) };
     },
     collectCdpDiagnostics: async (port) => { calls.order.push("collect-diagnostics"); calls.collect.push(port); return diagnostics; },
-    isCdpEndpointReady: async () => typeof endpointReady === "function" ? endpointReady() : endpointReady,
+    isCdpEndpointReady: async (port) => typeof endpointReady === "function" ? endpointReady(port) : endpointReady,
     waitForCodexTarget: async () => {},
     closeCodexProcesses: async (options) => { calls.close.push(options); await duringClose?.(); return { closedCount: 1 }; },
     launchCodex: async (options) => { calls.launch.push(options); return {}; },
@@ -177,9 +226,10 @@ async function harness(context, { acceptance = true, endpointReady = true, autoE
     selectInstallationId, validateCdpPort, validateExecutable: async (value) => value, runLaunchAndInjectFlow,
     dailyLogFilename, formatLogEntry, sanitizeLogText,
     TRAY_ICON_DATA_URL: "",
-    createTrayController: ({ actions }) => {
+    createTrayController: ({ actions, locale }) => {
       trayActions = actions;
-      return { showResidentNotice: () => {}, destroy: () => { calls.trayDestroyed += 1; } };
+      calls.trayLocales = [locale];
+      return { setLocale: next => calls.trayLocales.push(next), setPlayback: () => {}, showPlaybackNotice: () => {}, showResidentNotice: () => {}, destroy: () => { calls.trayDestroyed += 1; } };
     },
     prepareAcceptanceContext: async () => { calls.order.push("acceptance-context"); return acceptanceContext; },
     verifyCdpEndpointOwner: async (options) => {
@@ -228,6 +278,146 @@ test("desktop update IPC opens only the current allowlisted release and persists
   assert.equal((await f.ipc("cwb:dismiss-update", { version: "1.4.0" })).updateAvailable, false);
   assert.equal(JSON.parse(f.calls.writes.at(-1).content).dismissedUpdateVersion, "1.4.0");
   assert.equal((await f.ipc("cwb:open-update-url", { version: "1.4.0" })).ok, false);
+});
+
+test("autostart stays in the tray, verifies CDP ownership and watches normal hosts safely", async context => {
+  const fakedPorts = [true, false];
+  const f = await harness(context, { acceptance: false, argv: ["--autostart"],
+    detectedInstallations: [...installations, antigravity],
+    endpointReady: () => fakedPorts.shift(),
+    savedStartup: { reattachByHost: {
+      codex: { enabled: true, installationId: "local", port: 19335, adaptive: false },
+      antigravity: { enabled: true, installationId: "antigravity", port: 9336, adaptive: true },
+    } },
+  });
+  assert.equal(f.calls.windows, undefined);
+  assert.deepEqual(f.calls.starts, [19335]);
+  assert.deepEqual(f.calls.owner, [{ installationId: "local", port: 19335 }]);
+  assert.deepEqual(f.calls.actions.filter(({ action }) => action === "inject").map(({ hostType, port, adaptive }) => ({ hostType, port, adaptive })),
+    [{ hostType: "codex", port: 19335, adaptive: false }]);
+  assert.equal(f.calls.watchers.length, 2);
+  assert.deepEqual(copy(f.calls.watchers[1].options.ignoredProcessIds), [1003]);
+  assert.equal(f.calls.watchers[1].options.isBusy(), true);
+  assert.deepEqual([f.calls.close.length, f.calls.launch.length, f.calls.dialogs.length], [0, 0, 0]);
+  await f.trayActions.setPlaying(false);
+  await f.trayActions.nextWallpaper();
+  await f.trayActions.favorite("wallpaper-a");
+  assert.deepEqual(f.calls.playbackCommands, [
+    { url: controlUrl(19335), action: "playing", playing: false },
+    { url: controlUrl(19335), action: "next" },
+    { url: controlUrl(19335), action: "favorite", id: "wallpaper-a" },
+  ]);
+  assert.equal(f.calls.windows, undefined);
+  f.app.emit("second-instance", {}, ["electron"]);
+  assert.equal(f.calls.shown, 1);
+  assert.equal(f.calls.focused, 1);
+  f.app.quit();
+});
+
+function reattachTimers() {
+  const pending = new Map();
+  return {
+    pending,
+    timers: {
+      setTimeout(callback, delay) {
+        if (delay !== 3000) return setTimeout(callback, delay);
+        const timer = { unref() {} };
+        pending.set(timer, callback);
+        return timer;
+      },
+      clearTimeout(timer) {
+        if (!pending.delete(timer)) clearTimeout(timer);
+      },
+    },
+    async tick() {
+      assert.equal(pending.size, 1);
+      const [[timer, callback]] = pending;
+      pending.delete(timer);
+      await callback();
+    },
+  };
+}
+
+test("hidden autostart retries delayed CDP, verifies its owner, and stops after attachment", async context => {
+  const clock = reattachTimers();
+  let probes = 0;
+  const f = await harness(context, { acceptance: false, argv: ["--autostart"], timers: clock.timers,
+    endpointReady: () => ++probes > 1,
+    endpointOwner: () => probes === 2 ? installations[1] : installations[0],
+    savedStartup: { reattachByHost: { codex: { enabled: true, installationId: "local", port: 19335, adaptive: false } } },
+  });
+  assert.equal(probes, 1);
+  assert.equal(f.calls.watchers[0].options.isBusy(), true);
+  assert.deepEqual(f.calls.owner, []);
+  await clock.tick();
+  assert.equal(f.calls.owner.length, 1);
+  assert.deepEqual(f.calls.actions, []);
+  await clock.tick();
+  assert.equal(probes, 3);
+  assert.deepEqual(f.calls.owner, Array(2).fill({ installationId: "local", port: 19335 }));
+  assert.deepEqual(f.calls.actions.map(({ action, hostType, port, adaptive }) => ({ action, hostType, port, adaptive })),
+    [{ action: "inject", hostType: "codex", port: 19335, adaptive: false }]);
+  assert.equal(clock.pending.size, 0);
+  assert.equal(f.calls.windows, undefined);
+  assert.deepEqual([f.calls.close.length, f.calls.launch.length, f.calls.dialogs.length, f.calls.errors.length], [0, 0, 0, 0]);
+});
+
+test("manual apply, restore, disabling autostart, and quit cancel pending login reattach timers", async context => {
+  for (const action of ["cwb:apply-codex", "cwb:restore", "cwb:set-startup-settings", null]) {
+    const clock = reattachTimers();
+    let probes = 0;
+    const f = await harness(context, { acceptance: false, argv: ["--autostart"], timers: clock.timers,
+      endpointReady: () => ++probes > 1,
+      savedStartup: { launchAtLogin: true, reattachByHost: { codex: { enabled: true, installationId: "local", port: 19335 } } },
+    });
+    assert.equal(clock.pending.size, 1);
+    if (action === "cwb:set-startup-settings") {
+      assert.equal((await f.ipc(action, { launchAtLogin: false })).launchAtLogin, false);
+      assert.deepEqual(f.calls.actions, []);
+    } else if (action) {
+      assert.equal((await f.ipc(action, { installationId: "local", port: 19335 })).ok, true);
+    } else {
+      f.app.quit();
+    }
+    assert.equal(clock.pending.size, 0);
+  }
+});
+
+test("successful apply persists host reattach, and restore clears the selected host intent", async context => {
+  const f = await harness(context);
+  assert.equal((await f.ipc("cwb:apply-codex", { installationId: "local", port: 19335, adaptive: false })).ok, true);
+  assert.deepEqual(JSON.parse(f.calls.writes.at(-1).content).reattachByHost,
+    { codex: { enabled: true, installationId: "local", port: 19335, adaptive: false } });
+  assert.equal((await f.ipc("cwb:restore", { installationId: "local", port: 19335 })).ok, true);
+  assert.deepEqual(JSON.parse(f.calls.writes.at(-1).content).reattachByHost, {});
+});
+
+test("startup IPC persists allowlisted settings, reports shortcut conflicts and cleans the adapter on quit", async context => {
+  const f = await harness(context, { acceptance: false, packaged: true, osIntegration: true });
+  const [off, first, occupied] = NEXT_WALLPAPER_SHORTCUTS;
+  const loginItem = openAtLogin => ({ openAtLogin, path: "C:\\fixture-electron\\electron.exe", args: ["--autostart"] });
+  assert.deepEqual(f.calls.loginItems, [loginItem(false)]);
+  const set = patch => f.ipc("cwb:set-startup-settings", patch);
+  await assert.rejects(set({ launchAtLogin: "true" }));
+  await assert.rejects(set({ nextWallpaper: "Alt+F4" }));
+  assert.deepEqual(copy(await set({ launchAtLogin: true, nextWallpaper: first })),
+    { launchAtLogin: true, shortcuts: { nextWallpaper: first }, hotkeyStatus: "active" });
+  assert.deepEqual(f.calls.loginItems, [loginItem(false), loginItem(true)]);
+  f.calls.shortcutNext();
+  await turn();
+  assert.equal(f.calls.playbackCommands.at(-1).action, "next");
+  assert.equal((await set({ nextWallpaper: occupied })).hotkeyStatus, "conflict");
+  assert.deepEqual(f.calls.shortcutRemoved, [first]);
+  assert.equal(JSON.parse(f.calls.writes.at(-1).content).shortcuts.nextWallpaper, occupied);
+  assert.equal((await set({ nextWallpaper: off })).hotkeyStatus, "idle");
+  f.trayActions.quit();
+  await turn();
+  assert.equal(f.calls.shortcutDisposed, true);
+
+  const guarded = await harness(context, { packaged: true, osIntegration: true });
+  assert.equal((await guarded.ipc("cwb:set-startup-settings", { launchAtLogin: true, nextWallpaper: first })).hotkeyStatus, "idle");
+  assert.equal(guarded.calls.loginItems, undefined);
+  assert.equal(guarded.calls.shortcutAttempts, undefined);
 });
 
 test("native caption uses trusted theme-only IPC without persisting or starting a bridge", async context => {
@@ -463,7 +653,7 @@ test("before-quit prevents exit until the actual preview session confirms child 
   assert.deepEqual(fixture.calls.order.filter((value) => ["app.quit", "child.kill", "child.exit"].includes(value)), ["app.quit", "child.kill", "child.exit", "app.quit"]);
 });
 
-test("failed shutdown retains its child, rejects restarting the bridge and can retry quitting", async (context) => {
+test("failed quit unseals IPC and preview recovery while retaining ownership until child exit", async (context) => {
   const fixture = await harness(context, { rejectKill: true });
   await fixture.ipc("cwb:open-control-panel", { port: 19335 });
   fixture.trayActions.quit();
@@ -473,14 +663,38 @@ test("failed shutdown retains its child, rejects restarting the bridge and can r
   const reopen = await fixture.ipc("cwb:open-control-panel", { port: 19336 })
     .catch((error) => ({ ok: false, message: error.message }));
   assert.equal(reopen.ok, false);
-  assert.match(reopen.message, /退出|关闭/);
+  assert.match(reopen.message, /拒绝停止/);
   assert.equal(fixture.calls.starts.length, 1);
-  fixture.children[0].rejectKill = false;
+  assert.equal((await fixture.ipc("cwb:refresh-installations")).selectedId, "local");
+  fixture.children[0].finish();
+  assert.equal((await fixture.ipc("cwb:open-control-panel", { port: 19336 })).ok, true);
+  assert.equal(fixture.calls.starts.length, 2);
+  fixture.children[1].rejectKill = false;
   fixture.trayActions.quit();
   await turn();
   assert.deepEqual(fixture.calls.prevented, [true, true, false]);
   assert.equal(fixture.children[0].killCount, 2);
+  assert.equal(fixture.children[1].killCount, 1);
   assert.equal(fixture.calls.trayDestroyed, 1);
+});
+
+test("failed native cleanup is retried before the workbench attaches a new provider", async context => {
+  let closeAttempts = 0;
+  const f = await harness(context, { nativeCloseDeferred: () => {
+    if (++closeAttempts === 1) throw Error("native cleanup failed");
+  } });
+  await f.ipc("cwb:open-control-panel", { port: 19335 });
+  f.trayActions.quit();
+  await turn();
+  assert.equal(f.calls.errors.length, 1);
+  assert.equal(f.children[0].exited, true);
+  await f.ipc("cwb:open-control-panel", { port: 19335 });
+  assert.equal(closeAttempts, 2);
+  assert.equal(f.calls.nativeHosts.length, 2);
+  assert.equal(f.calls.nativePeers[1], f.children[1]);
+  f.trayActions.quit();
+  await turn();
+  assert.equal(f.calls.trayDestroyed, 1);
 });
 
 test("quitting rejects every mutating IPC without settings writes or dialogs", async (context) => {
@@ -495,7 +709,7 @@ test("quitting rejects every mutating IPC without settings writes or dialogs", a
   assert.deepEqual({ writes: fixture.calls.writes.length, dialogs: fixture.calls.dialogs.length, detects: fixture.calls.detects }, before);
 });
 
-test("failed shutdown never reopens apply paths that could close or launch Codex", async (context) => {
+test("failed shutdown blocks host mutations until the bridge child can be replaced", async (context) => {
   const fixture = await harness(context, { acceptance: false, endpointReady: false, rejectKill: true });
   await fixture.ipc("cwb:open-control-panel", { port: 19335 });
   fixture.trayActions.quit();
@@ -505,9 +719,13 @@ test("failed shutdown never reopens apply paths that could close or launch Codex
   const result = await fixture.ipc("cwb:apply-codex", { installationId: "local", port: 19335 })
     .catch((error) => ({ ok: false, message: error.message }));
   assert.equal(result.ok, false);
-  assert.match(result.message, /退出|关闭/);
+  assert.match(result.message, /拒绝停止/);
   for (const key of ["launch", "close", "dialogs", "actions"]) assert.equal(fixture.calls[key].length, 0, key);
   assert.equal(fixture.calls.starts.length, 1);
+  fixture.children[0].finish();
+  assert.equal((await fixture.ipc("cwb:apply-codex", { installationId: "local", port: 19335 })).ok, true);
+  assert.equal(fixture.calls.launch.length, 1);
+  assert.equal((await fixture.ipc("cwb:restore", { installationId: "local", port: 19335 })).ok, true);
 });
 
 test("acceptance refuses a valid but unlisted host instead of widening its target manifest", async (context) => {
@@ -548,6 +766,52 @@ test("failed apply diagnostics verify ownership again and save only probe metada
 });
 
 const takeoverOrdinary = { processId: 2001, commandLine: 'ChatGPT.exe', mainWindowHandle: 99 };
+
+test("adaptive checkbox forwards the new value to tray Apply", async context => {
+  const renderer = await desktopRendererHarness(context);
+  const controls = embeddedTargetControls();
+  const host = await embeddedHostHarness({ controls });
+  host.handlers.DOMContentLoaded();
+  controls['#desktopInstallationSelect'].value = "isolated-codex";
+  controls['#desktopPortInput'].value = '12345';
+  controls['#desktopAdaptiveInput'].checked = false;
+  controls['#desktopAdaptiveInput'].events.change();
+  const message = host.messages.at(-1);
+  assert.equal(message.type, "target-change");
+  renderer.emit(message);
+  renderer.tray("apply");
+  await turn();
+  renderer.completeFlush(true);
+  await turn();
+  assert.equal(renderer.calls.apply[0].adaptive, false);
+});
+
+test("direct process inspection clears saved proxy arguments for apply and takeover", async context => {
+  for (const takeover of [false, true]) {
+    const endpoints = [true, false, false];
+    const f = await harness(context, {
+      acceptance: false,
+      endpointReady: () => takeover && (endpoints.shift() ?? false),
+      takeoverProcesses: [takeoverOrdinary],
+      savedLaunchArgs: { local: ["--proxy-server=http://127.0.0.1:3128"] },
+    });
+    assert.equal((await f.ipc("cwb:apply-codex", { installationId: "local", port: 19335 })).ok, true);
+    if (takeover) await f.calls.watchers[0].options.onTakeover({ ordinary: [takeoverOrdinary] });
+    assert.deepEqual(copy(f.calls.launch[0].extraArgs ?? []), []);
+    assert.deepEqual(JSON.parse(f.calls.writes.at(-1).content).preservedLaunchArgs, {});
+  }
+});
+
+test("failed or unavailable ordinary process inspection retains the saved proxy", async context => {
+  for (const processes of [[], [{ ...takeoverOrdinary, commandLine: "" }], () => { throw Error("process query failed"); }]) {
+    const proxy = "--proxy-server=http://127.0.0.1:3128";
+    const f = await harness(context, { acceptance: false, endpointReady: false,
+      takeoverProcesses: processes, savedLaunchArgs: { local: [proxy] } });
+    assert.equal((await f.ipc("cwb:apply-codex", { installationId: "local", port: 19335 })).ok, true);
+    assert.deepEqual(copy(f.calls.launch[0].extraArgs), [proxy]);
+    assert.deepEqual(JSON.parse(f.calls.writes.at(-1).content).preservedLaunchArgs, { local: [proxy] });
+  }
+});
 test('restore cancels an in-flight takeover before launch and drains it before restoring', async context => {
   let ready = true, releaseClose;
   const f = await harness(context, { acceptance: false, endpointReady: () => ready,

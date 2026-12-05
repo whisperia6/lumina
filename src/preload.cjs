@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld("cwbDesktop", {
   windowChrome: process.platform === "win32",
   setWorkbenchTheme: (theme) => ipcRenderer.invoke("cwb:set-workbench-theme", theme),
   getState: () => ipcRenderer.invoke("cwb:get-state"),
+  setLocale: (locale) => ipcRenderer.invoke("cwb:set-locale", locale),
+  setStartupSettings: (settings) => ipcRenderer.invoke("cwb:set-startup-settings", settings),
   getUpdateState: () => ipcRenderer.invoke("cwb:get-update-state"),
   checkUpdates: () => ipcRenderer.invoke("cwb:check-updates"),
   dismissUpdate: (version) => ipcRenderer.invoke("cwb:dismiss-update", { version }),

@@ -1,12 +1,24 @@
 (() => {
   "use strict";
 
+  const i18n = window.cwbWorkbenchI18n;
+  const { t, libraryError, paint, paintAttribute } = i18n;
+  const resolveText = value => typeof value === "function" ? value() : value;
+
   const DEFAULT_EFFECTS = Object.freeze({
     brightness: 72,
     darkness: 22,
     blur: 0,
     saturation: 100,
     fit: "cover",
+    positionX: 50,
+    positionY: 50,
+    zoom: 100,
+    contrast: 100,
+    opacity: 100,
+    playbackRate: 1,
+    volume: 50,
+    transitionDurationMs: 600,
     liquidGlass: true,
     glassOpacity: 62,
     glassBlur: 18,
@@ -24,22 +36,42 @@
   });
 
   const TYPE_LABELS = {
-    video: "VIDEO",
-    web: "WEB",
-    scene: "SCENE",
-    image: "IMAGE",
-    application: "APP",
-    unknown: "OTHER",
+    video: "video",
+    web: "web",
+    scene: "scene",
+    image: "image",
+    application: "appType",
+    unknown: "otherType",
   };
+  const glassTintLabels = { dark: "glassDark", neutral: "glassNeutral", frost: "glassFrost" };
+  const librarySortKey = "cwb.workbench.librarySort";
+  const librarySortModes = ["default", "recent", "name", "type"];
+  const libraryFlags = {
+    favorite: { field: "favoriteIds", label: "favoriteWallpaper" },
+    pinned: { field: "pinnedIds", label: "pinWallpaper" },
+  };
+
+  function savedLibrarySort() {
+    try {
+      const value = window.localStorage.getItem(librarySortKey);
+      if (librarySortModes.includes(value)) return value;
+    } catch { /* The workbench can run without storage. */ }
+    return "default";
+  }
 
   const state = {
     inventory: [],
     stats: {},
     config: {},
     selectedId: null,
+    previewMode: "pure",
     effects: { ...DEFAULT_EFFECTS },
     defaultEffects: { ...DEFAULT_EFFECTS },
+    glassQuickStyles: {},
     filter: "all",
+    favoritesOnly: false,
+    librarySort: savedLibrarySort(),
+    pendingLibraryFlags: new Set(),
     query: "",
     connected: false,
     injected: false,
@@ -66,7 +98,6 @@
   let scenePreloadTimer = null;
   let scenePreloadRequest = null;
   let workbenchScenePreload = null;
-  let sceneSelectionVersion = 0;
 
   const $ = (selector) => document.querySelector(selector);
   const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -87,6 +118,8 @@
     sourcePath: $("#sourcePath"),
     searchInput: $("#searchInput"),
     typeFilters: $("#typeFilters"),
+    favoritesFilter: $("#favoritesFilter"),
+    librarySort: $("#librarySort"),
     connectionStatus: $("#connectionStatus"),
     statusTitle: $("#statusTitle"),
     statusDetail: $("#statusDetail"),
@@ -170,7 +203,7 @@
     return {
       ...raw,
       id: String(id),
-      title: String(raw.title ?? raw.name ?? raw.displayName ?? `未命名壁纸 ${index + 1}`),
+      get title() { return String(raw.title ?? raw.name ?? raw.displayName ?? t("unnamedWallpaper", { number: index + 1 })); },
       type,
       previewUrl: String(previewUrl || ""),
       mediaUrl: String(mediaUrl || ""),
@@ -229,6 +262,10 @@
     return nested.config && typeof nested.config === "object" ? nested.config : nested;
   }
 
+  function localizedError(renderMessage) {
+    return Object.assign(new Error(renderMessage()), { renderMessage });
+  }
+
   async function api(path, options = {}) {
     const request = {
       cache: "no-store",
@@ -245,7 +282,7 @@
     try {
       response = await fetch(`api/${path}`, request);
     } catch (error) {
-      throw new Error("无法连接本地桥接服务，请确认程序仍在运行。", { cause: error });
+      throw Object.assign(localizedError(() => t("bridgeOfflineError")), { cause: error });
     }
 
     const text = await response.text();
@@ -259,8 +296,12 @@
     }
 
     if (!response.ok) {
-      const message = payload?.message ?? payload?.error?.message ?? payload?.error ?? `请求失败（HTTP ${response.status}）`;
-      throw new Error(String(message));
+      const message = payload?.message ?? payload?.error?.message ?? payload?.error;
+      if (payload?.errorCode) throw localizedError(() =>
+        libraryError(payload.errorCode, message ?? t("httpError", { status: response.status })));
+      throw message == null
+        ? localizedError(() => t("httpError", { status: response.status }))
+        : new Error(String(message));
     }
     return payload;
   }
@@ -337,8 +378,8 @@
 
   function setConnection(stateName, title, detail) {
     elements.connectionStatus.dataset.state = stateName;
-    elements.statusTitle.textContent = title;
-    elements.statusDetail.textContent = detail;
+    paint(elements.statusTitle, "textContent", title);
+    paint(elements.statusDetail, "textContent", detail);
   }
 
   function setBusy(button, busy) {
@@ -351,12 +392,12 @@
   function setSaveState(mode, text) {
     elements.saveIndicator.classList.toggle("is-saving", mode === "saving");
     elements.saveIndicator.classList.toggle("is-error", mode === "error");
-    elements.saveIndicator.lastChild.textContent = text;
+    paint(elements.saveIndicator.lastChild, "textContent", text);
   }
 
   function showError(title, message) {
-    elements.errorTitle.textContent = title;
-    elements.errorMessage.textContent = message;
+    paint(elements.errorTitle, "textContent", title);
+    paint(elements.errorMessage, "textContent", message);
     elements.errorBanner.hidden = false;
   }
 
@@ -366,8 +407,8 @@
 
   function toast(message, type = "success") {
     const node = document.createElement("div");
-    node.className = `toast${type === "error" ? " is-error" : ""}`;
-    node.textContent = message;
+    node.className = `toast${type === "success" ? "" : ` is-${type}`}`;
+    paint(node, "textContent", message);
     elements.toastRegion.append(node);
     window.setTimeout(() => {
       node.classList.add("is-leaving");
@@ -375,7 +416,22 @@
     }, 2800);
   }
 
+  function warnHostSync(payload) {
+    const failed = (payload.hostSync ?? []).filter(({ status }) => status === "failed")
+      .map(({ hostType }) => ({ codex: "Codex", antigravity: "Antigravity" })[hostType]).filter(Boolean);
+    if (!failed.length) return false;
+    toast(() => t("hostSyncWarning", { hosts: failed.join(t("listSeparator")) }), "warning");
+    return true;
+  }
+
   function responseMessage(payload, fallback) {
+    if (i18n.current() === "en-US") {
+      const result = payload?.data ?? payload;
+      const message = result?.status === "engine-degraded" ? t("injectionDegraded") : fallback;
+      return result?.deferredTargets > 0
+        ? `${message} ${t("injectionDeferred", { count: result.deferredTargets })}`
+        : message;
+    }
     return String(payload?.message ?? payload?.data?.message ?? fallback);
   }
 
@@ -384,7 +440,7 @@
   }
 
   function typeLabel(type) {
-    return TYPE_LABELS[type] ?? String(type || "OTHER").toUpperCase();
+    return t(Object.hasOwn(TYPE_LABELS, type) ? TYPE_LABELS[type] : "otherType");
   }
 
   function isProjectPlayable(project) {
@@ -395,51 +451,72 @@
   function updateLibrarySummary(filteredCount = null) {
     const total = state.inventory.length;
     if (state.loading) {
-      elements.librarySummary.textContent = "正在连接 Wallpaper Engine…";
+      paint(elements.librarySummary, "textContent", () => t("connectingWe"));
       return;
     }
     if (filteredCount != null && filteredCount !== total) {
-      elements.librarySummary.textContent = `匹配 ${filteredCount} / ${total} 张 · 隐藏 ${state.stats.hidden ?? 0} 张`;
+      paint(elements.librarySummary, "textContent", () => t("filteredCount", { count: filteredCount, total, hidden: state.stats.hidden ?? 0 }));
       return;
     }
 
     const live = state.inventory.filter(isProjectPlayable).length;
     const hintedTotal = Number(state.stats.total ?? state.stats.count);
     const displayTotal = Number.isFinite(hintedTotal) ? hintedTotal : total;
-    elements.librarySummary.textContent = displayTotal
-      ? `${displayTotal} 张壁纸 · ${live} 张可动态预览`
-      : "未扫描到可用项目";
+    paint(elements.librarySummary, "textContent", () => displayTotal
+      ? t("wallpaperCounts", { count: displayTotal, live })
+      : t("noScannedProjects"));
   }
 
   function updateSourceLabel() {
     const source = state.stats.sourcePath
       ?? state.stats.rootPath
       ?? state.stats.wallpaperRoot
-      ?? state.stats.source
-      ?? "Wallpaper Engine 本地库";
-    elements.sourcePath.textContent = String(source);
-    elements.sourcePath.title = String(source);
+      ?? state.stats.source;
+    const text = () => String(source ?? t("weLocalLibrary"));
+    paint(elements.sourcePath, "textContent", text);
+    paint(elements.sourcePath, "title", text);
   }
 
-  function filteredProjects() {
-    const query = state.query.trim().toLocaleLowerCase("zh-CN");
-    return state.inventory.filter((project) => {
-      const allowed = (state.config.library?.allowedRatings ?? ["everyone", "pg13", "mature", "unrated"])
+  function filteredProjects(favoriteIds, pinnedIds) {
+    const locale = i18n.current();
+    const query = state.query.trim().toLocaleLowerCase(locale);
+    const library = state.config.library;
+    const matching = state.inventory.filter((project) => {
+      const allowed = (library?.allowedRatings ?? ["everyone", "pg13", "mature", "unrated"])
         .includes(project.contentRating ?? "unrated");
       const matchesPolicy = state.hiddenView ? project.hidden && allowed : !project.hidden && project.eligible !== false;
       const matchesType = state.filter === "all" || project.type === state.filter;
-      const haystack = `${project.title} ${project.type} ${project.id}`.toLocaleLowerCase("zh-CN");
-      return matchesPolicy && matchesType && (!query || haystack.includes(query));
+      const haystack = `${project.title} ${project.type} ${project.id}`.toLocaleLowerCase(locale);
+      return matchesPolicy && matchesType && (!state.favoritesOnly || favoriteIds.has(project.id))
+        && (!query || haystack.includes(query));
     });
+    const collator = new Intl.Collator(locale, { sensitivity: "accent" });
+    const byName = (a, b) => collator.compare(a.title, b.title);
+    const recent = library?.lastUsedAtById ?? {};
+    const lastUsed = (id) => Object.hasOwn(recent, id) ? recent[id] : 0;
+    const compare = {
+      default: () => 0,
+      recent: (a, b) => lastUsed(b.id) - lastUsed(a.id),
+      name: byName,
+      type: (a, b) => collator.compare(a.type, b.type) || byName(a, b),
+    }[state.librarySort];
+    return matching.sort((a, b) => Number(pinnedIds.has(b.id)) - Number(pinnedIds.has(a.id)) || compare(a, b));
   }
 
   function renderInventory() {
-    const matching = filteredProjects();
+    const favoriteIds = new Set(state.config.library?.favoriteIds);
+    const pinnedIds = new Set(state.config.library?.pinnedIds);
+    const matching = filteredProjects(favoriteIds, pinnedIds);
     const projects = matching.slice(0, state.libraryPage * 60);
+    const focused = document.activeElement;
+    const focusedFlag = focused?.dataset.libraryFlag;
+    const focusedId = focusedFlag && focused.closest(".wallpaper-entry")?.querySelector(".wallpaper-card")?.dataset.id;
+    let focusTarget;
     elements.wallpaperList.replaceChildren();
 
     for (const project of projects) {
       const fragment = elements.wallpaperTemplate.content.cloneNode(true);
+      i18n.localize(fragment);
       const card = fragment.querySelector(".wallpaper-card");
       const preview = fragment.querySelector("img");
       const title = fragment.querySelector(".wallpaper-card__title");
@@ -452,16 +529,16 @@
       card.disabled = Boolean(project.hidden || state.libraryBusy || project.eligible === false);
       card.classList.toggle("is-selected", project.id === state.selectedId);
       card.setAttribute("aria-selected", String(project.id === state.selectedId));
-      card.setAttribute("aria-label", `选择壁纸：${project.title}`);
-      title.textContent = project.title;
-      type.textContent = typeLabel(project.type);
-      live.textContent = isProjectPlayable(project) ? "动态预览" : project.type === "image" ? "静态图片" : "预览图";
+      paintAttribute(card, "aria-label", () => t("selectWallpaper", { title: project.title }));
+      paint(title, "textContent", () => project.title);
+      paint(type, "textContent", () => typeLabel(project.type));
+      paint(live, "textContent", () => isProjectPlayable(project) ? t("livePreview") : project.type === "image" ? t("stillImage") : t("previewImage"));
       live.classList.toggle("is-live", isProjectPlayable(project));
       play.hidden = !isProjectPlayable(project);
 
       if (project.previewUrl) {
         preview.src = project.previewUrl;
-        preview.alt = `${project.title} 预览图`;
+        paint(preview, "alt", () => t("wallpaperPreviewAlt", { title: project.title }));
         preview.addEventListener("error", () => preview.classList.add("is-broken"), { once: true });
       } else {
         preview.removeAttribute("src");
@@ -473,12 +550,28 @@
       card.addEventListener("focus", () => scheduleScenePreload(project));
       card.addEventListener("pointerleave", () => window.clearTimeout(scenePreloadTimer));
       card.addEventListener("blur", () => window.clearTimeout(scenePreloadTimer));
+      for (const button of fragment.querySelectorAll("[data-library-flag]")) {
+        const flag = button.dataset.libraryFlag;
+        const { label } = libraryFlags[flag];
+        const active = (flag === "favorite" ? favoriteIds : pinnedIds).has(project.id);
+        const pendingKey = JSON.stringify([project.id, flag]);
+        button.disabled = !state.connected || state.libraryBusy;
+        button.setAttribute("aria-pressed", String(active));
+        button.setAttribute("aria-disabled", String(state.pendingLibraryFlags.has(pendingKey)));
+        paintAttribute(button, "aria-label", () => t(label, { title: project.title }));
+        paintAttribute(button, "title", () => t(label, { title: project.title }));
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          void setLibraryFlag(project.id, flag, !active, pendingKey, button);
+        });
+        if (project.id === focusedId && flag === focusedFlag) focusTarget = button;
+      }
       const mark = fragment.querySelector(".asset-mark");
       mark.checked = state.markedIds.has(project.id);
       mark.disabled = state.libraryBusy;
-      mark.setAttribute("aria-label", `选择管理：${project.title}`);
+      paintAttribute(mark, "aria-label", () => t("selectToManage", { title: project.title }));
       mark.addEventListener("change", () => {
-        if (mark.checked && state.markedIds.size >= 100) { mark.checked = false; toast("每批最多管理 100 张壁纸", "error"); return; }
+        if (mark.checked && state.markedIds.size >= 100) { mark.checked = false; toast(() => t("batchLimit"), "error"); return; }
         if (mark.checked) state.markedIds.add(project.id);
         else state.markedIds.delete(project.id);
         renderLibraryControls();
@@ -486,7 +579,7 @@
       const rating = fragment.querySelector(".asset-rating");
       rating.value = project.contentRating ?? "unrated";
       rating.disabled = state.libraryBusy;
-      rating.setAttribute("aria-label", `${project.title} 的内容分级`);
+      paintAttribute(rating, "aria-label", () => t("projectRating", { title: project.title }));
       rating.addEventListener("change", () => manageLibrary("rating", [project.id], { rating: rating.value }));
       const restore = fragment.querySelector(".asset-restore");
       restore.hidden = !project.hidden;
@@ -496,7 +589,7 @@
       remove.hidden = project.source !== "imported";
       remove.disabled = state.libraryBusy;
       remove.addEventListener("click", async () => {
-        if (await confirmLibrary(`移除库索引和当前目录的「${project.title}」文件？迁移保留的旧副本与 WE 源文件不会删除。`)) {
+        if (await confirmLibrary(() => t("confirmRemoveWallpaper", { title: project.title }))) {
           await manageLibrary("remove", [project.id]);
         }
       });
@@ -506,11 +599,12 @@
     elements.wallpaperList.hidden = projects.length === 0;
     elements.emptyState.hidden = projects.length !== 0;
     if (!projects.length) {
-      elements.emptyMessage.textContent = state.inventory.length
-        ? "尝试更换关键词或筛选类型。"
-        : "可以导入 JPG、PNG 或 MP4，也可以扫描 Wallpaper Engine 本地库。";
+      paint(elements.emptyMessage, "textContent", () => state.inventory.length
+        ? t("emptyFiltered")
+        : t("emptyUnfiltered"));
     }
     elements.moreWallpapers.hidden = projects.length >= matching.length;
+    if (focusedId) (focusTarget ?? elements.favoritesFilter).focus({ preventScroll: true });
     updateLibrarySummary(matching.length);
     renderLibraryControls();
   }
@@ -658,6 +752,7 @@
   }
 
   const authorPanel = cwbAuthorProperties.createAuthorPropertiesPanel({
+    i18n,
     root: $("#authorPropertiesPanel"),
     fetchState: async (id) => withPreviewAuthorReadback(id, await api("author-properties/" + encodeURIComponent(id))),
     saveState: async (id, body) => {
@@ -698,7 +793,7 @@
     if (result && typeof result.catch === "function") result.catch(() => {
       if (state.playRejectedRevision === state.mediaRevision) return;
       state.playRejectedRevision = state.mediaRevision;
-      toast("浏览器拒绝自动播放，请点击播放；有声壁纸可能需要在目标应用中交互后重新应用。", "error");
+      toast(() => t("autoplayRejected"), "error");
     });
   }
 
@@ -733,7 +828,7 @@
         if (result.ok) state.scenePreview.fallbackReason = result.fallbackReason;
         updatePreviewLabel();
       }
-      if (result.error) toast("壁纸加载失败，已保留旧画面；可选择其他壁纸或重新扫描。", "error");
+      if (result.error) toast(() => t("wallpaperLoadFailed"), "error");
       return result;
     } finally {
       if (state.previewLoadingRevision === revision) { state.previewLoadingRevision = null; state.previewLoadingId = null; }
@@ -748,21 +843,21 @@
     if (["scene", "web"].includes(project.type) && project.scenePreviewAvailable) {
       const failed = scenePreviewFailures.has(project.id);
       const live = preview.id === project.id && preview.phase === "ready" && !failed;
-      elements.previewStateText.textContent = failed
-        ? preview.fallbackReason === "embedded_video" ? "内嵌视频回退" : preview.fallbackReason ? "静态回退" : "GPU 预览失败"
-        : live ? !playback.playing ? "预览已暂停" : project.type === "web" ? "Web GPU 实时" : `Scene 实时 · ${preview.fps ?? 0} FPS` : "GPU 加载中";
-      elements.previewStateText.title = live ? `实际画布 ${preview.width}×${preview.height}；这里是引擎帧率，不是物理屏幕帧率。` : "工作台预览与目标应用宿主验收相互独立。";
+      paint(elements.previewStateText, "textContent", () => failed
+        ? preview.fallbackReason === "embedded_video" ? t("embeddedVideoFallback") : preview.fallbackReason ? t("staticFallback") : t("gpuPreviewFailed")
+        : live ? !playback.playing ? t("previewPaused") : project.type === "web" ? t("webGpuLive") : t("sceneLive", { fps: preview.fps ?? 0 }) : t("gpuLoading"));
+      paint(elements.previewStateText, "title", () => live ? t("engineFrameRate", { width: preview.width, height: preview.height }) : t("previewIndependent"));
     } else {
-      elements.previewStateText.textContent = isProjectPlayable(project)
-        ? (playback.playing ? "本地预览中" : "预览已暂停") : "静态预览";
-      elements.previewStateText.title = "";
+      paint(elements.previewStateText, "textContent", () => isProjectPlayable(project)
+        ? (playback.playing ? t("previewPlaying") : t("previewPaused")) : t("staticPreview"));
+      paint(elements.previewStateText, "title", "");
     }
   }
 
   function updateNowPlaying() {
     const project = currentProject();
     void authorPanel.select(project);
-    elements.welcomeCard.hidden = Boolean(project);
+    updateWelcomeCard(project);
     elements.nowPlaying.hidden = !project;
     elements.injectButton.disabled = !project || state.libraryBusy || project.eligible === false;
     elements.engineRetryButton.hidden = !project || !["scene", "web"].includes(project.type);
@@ -773,7 +868,14 @@
       const images = state.inventory.filter(item => item.type === "image" && item.eligible !== false && !item.hidden && item.mediaUrl);
       const key = images.map(item => item.id).join("|");
       if (select.dataset.options !== key) {
-        select.replaceChildren(new Option("默认预览图", ""), ...images.map(item => new Option(item.title, item.id)));
+        const defaultOption = new Option("", "");
+        paint(defaultOption, "textContent", () => t("defaultPreview"));
+        const options = images.map(item => {
+          const option = new Option("", item.id);
+          paint(option, "textContent", () => item.title);
+          return option;
+        });
+        select.replaceChildren(defaultOption, ...options);
         select.dataset.options = key;
       }
       select.value = state.config.engineFallbacks?.[project?.id]?.staticId || "";
@@ -781,14 +883,18 @@
     }
 
     if (!project) return;
-    elements.currentWallpaperTitle.textContent = project.title;
-    elements.currentWallpaperType.textContent = typeLabel(project.type);
+    paint(elements.currentWallpaperTitle, "textContent", () => project.title);
+    paint(elements.currentWallpaperType, "textContent", () => typeLabel(project.type));
     const playable = isProjectPlayable(project);
     elements.playButton.disabled = !playable && !state.config.playlists?.enabled;
-    elements.playButton.title = playable ? "播放/暂停" : "此项目仅支持静态预览";
+    paint(elements.playButton, "title", () => playable ? t("playPause") : t("staticPreviewOnly"));
     elements.playButton.classList.toggle("is-paused", !state.effects.playing);
-    elements.playButton.setAttribute("aria-label", state.effects.playing ? "暂停预览" : "播放预览");
+    paintAttribute(elements.playButton, "aria-label", () => state.effects.playing ? t("pausePreview") : t("playPreview"));
     updatePreviewLabel();
+  }
+
+  function updateWelcomeCard(project) {
+    elements.welcomeCard.hidden = Boolean(project) || state.previewMode === "codex";
   }
 
   function rangeProgress(input) {
@@ -822,6 +928,12 @@
     style.setProperty("--cwb-glass-saturation", `${effects.glassSaturation}%`);
     style.setProperty("--cwb-sidebar-alpha", String(effects.glassOpacity * 55 / 10000));
     $("#liquidGlassControls").disabled = !effects.liquidGlass;
+    for (const button of $$("[data-glass-style]")) {
+      const style = state.glassQuickStyles[button.dataset.glassStyle];
+      button.disabled = !style;
+      button.setAttribute("aria-pressed", String(Boolean(style)
+        && Object.entries(style).every(([key, value]) => effects[key] === value)));
+    }
     for (const output of $$("[data-glass-value]")) {
       output.value = `${effects[output.dataset.glassValue]}${output.dataset.unit}`;
     }
@@ -847,9 +959,9 @@
       const value = document.getElementById(group.dataset.segmentSelect).value;
       for (const radio of group.querySelectorAll("input")) radio.checked = radio.value === value;
     }
-    $("#glassSwatchStatus").value = effects.liquidGlass
-      ? `${$("#glassTintSelect").selectedOptions[0].textContent} · ${effects.glassBlur}px`
-      : "已关闭";
+    paint($("#glassSwatchStatus"), "value", () => effects.liquidGlass
+      ? t("glassStatus", { tint: t(glassTintLabels[effects.glassTint]), blur: effects.glassBlur })
+      : t("off"));
     elements.playbackToggle.checked = Boolean(effects.playing);
     elements.brightnessValue.value = `${effects.brightness}%`;
     elements.darknessValue.value = `${effects.darkness}%`;
@@ -874,81 +986,132 @@
   }
 
   function configPayload(extra = {}) {
+    const { effects: effectPatch, ...rest } = extra;
     const effects = { ...state.effects }; delete effects.onBattery;
+    if (document.documentElement.dataset.cwbDesktopEmbedded === "true") delete effects.playing;
     return {
-      effects,
+      effects: { ...effects, ...effectPatch },
       media: { ...state.config.media },
-      ...extra,
+      ...rest,
     };
   }
 
-  async function persistConfig(extra = {}, revision = ++state.saveRevision) {
-    setSaveState("saving", "正在保存…");
-    const body = JSON.stringify(configPayload(extra));
-    const previous = state.saveQueue;
-    let finish;
-    state.saveQueue = new Promise((resolve) => { finish = resolve; });
+  function enqueueConfigWrite(write) {
+    const operation = state.saveQueue.then(write);
+    state.saveQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  async function setLibraryFlag(id, flag, enabled, pendingKey, button) {
+    if (state.libraryBusy || state.pendingLibraryFlags.has(pendingKey)) return;
+    state.pendingLibraryFlags.add(pendingKey);
+    button.setAttribute("aria-disabled", "true");
     try {
-      await previous;
-      const payload = await api("config", {
-        method: "POST",
-        body,
+      await enqueueConfigWrite(async () => {
+        const field = libraryFlags[flag].field;
+        const payload = await api("library/flag", { method: "POST", body: JSON.stringify({ id, flag, enabled }) });
+        state.config.library = { ...state.config.library, [field]: payload[field] };
       });
-      if (revision === state.saveRevision) setSaveState("saved", "设置已保存");
-      const returned = extractConfig(payload);
-      if (revision === state.saveRevision) state.config = { ...state.config, ...returned };
-      if (revision === state.saveRevision) state.effectsDirty = false;
-      return payload;
     } catch (error) {
-      if (revision === state.saveRevision) setSaveState("error", "保存失败");
-      throw error;
+      toast(error.renderMessage ?? error.message, "error");
     } finally {
-      finish();
+      state.pendingLibraryFlags.delete(pendingKey);
+      renderInventory();
     }
+  }
+
+  function persistConfig(extra = {}, revision = ++state.saveRevision) {
+    setSaveState("saving", () => t("saving"));
+    const body = JSON.stringify(configPayload(extra));
+    return enqueueConfigWrite(async () => {
+      try {
+        const payload = await api("config", { method: "POST", body });
+        const returned = extractConfig(payload);
+        if (revision === state.saveRevision) {
+          setSaveState("saved", () => t("settingsSaved"));
+          warnHostSync(payload);
+          state.config = { ...state.config, ...returned };
+          state.effectsDirty = false;
+        }
+        if (extra.selectedId && returned.library?.lastUsedAtById) {
+          state.config.library = { ...state.config.library, lastUsedAtById: returned.library.lastUsedAtById };
+          if (state.librarySort === "recent") renderInventory();
+        }
+        return payload;
+      } catch (error) {
+        if (revision === state.saveRevision) setSaveState("error", () => t("saveFailed"));
+        throw error;
+      }
+    });
   }
 
   function scheduleConfigSave() {
     state.effectsDirty = true;
     window.clearTimeout(state.saveTimer);
     const revision = ++state.saveRevision;
-    setSaveState("saving", "正在保存…");
+    setSaveState("saving", () => t("saving"));
     state.saveTimer = window.setTimeout(() => {
       persistConfig({}, revision).catch((error) => toast(error.message, "error"));
     }, 260);
   }
 
-  async function selectProject(id) {
+  function savePlaybackIntent() {
+    window.clearTimeout(state.saveTimer);
+    state.effectsDirty = true;
+    return persistConfig({ effects: { playing: state.effects.playing } })
+      .catch(error => toast(error.renderMessage ?? error.message, "error"));
+  }
+
+  function selectProject(id) {
     const project = state.inventory.find((candidate) => candidate.id === id);
+    const previous = window.__cwbWallpaperSelection;
     if (!project || project.hidden || project.eligible === false || state.libraryBusy
-      || (project.id === state.selectedId && !state.sceneSelectingId) || id === state.sceneSelectingId) return;
+      || (project.id === state.selectedId && !state.sceneSelectingId && !previous?.error) || id === state.sceneSelectingId) return;
 
     window.clearTimeout(scenePreloadTimer);
     state.sceneSelectingId = id;
-    const selectionVersion = ++sceneSelectionVersion;
+    const selection = { pending: true, error: null, promise: null };
+    window.__cwbWallpaperSelection = selection;
+    selection.promise = completeSelection(project, selection);
+    return selection.promise;
+  }
+
+  async function completeSelection(project, selection) {
     // Warm Codex while the workbench loads, not only after its preview is ready.
     if (project.type === "scene") void requestScenePreload(project.id, { force: true });
     else { scenePreloadRequest = null; void requestScenePreload(null); }
-    const operation = showProjectMedia(project);
-    const mediaRevision = state.mediaRevision;
     try {
+      const operation = showProjectMedia(project);
+      const mediaRevision = state.mediaRevision;
       const result = await operation;
-      if (mediaRevision !== state.mediaRevision || result.cancelled) return;
-      if (!result.ok) { scenePreloadRequest = null; void requestScenePreload(null); return; }
+      if (window.__cwbWallpaperSelection !== selection) return;
+      if (mediaRevision !== state.mediaRevision || result.cancelled || !result.ok) {
+        selection.error = "selectionBeforeApply";
+        scenePreloadRequest = null;
+        void requestScenePreload(null);
+        return;
+      }
       scenePreloadRequest = null;
       state.selectedId = project.id;
       renderInventory();
       updateNowPlaying();
       try { await persistConfig({ selectedId: project.id }); }
-      catch (error) { toast(`壁纸已预览，但无法保存选择：${error.message}`, "error"); }
+      catch (error) {
+        selection.error = "saveBeforeApply";
+        toast(() => t("wallpaperSelectionSaveFailed", { error: error.message }), "error");
+      }
+    } catch {
+      selection.error = "selectionBeforeApply";
     } finally {
-      if (sceneSelectionVersion === selectionVersion) state.sceneSelectingId = null;
+      selection.pending = false;
+      if (window.__cwbWallpaperSelection === selection) state.sceneSelectingId = null;
     }
   }
 
   async function loadInventory({ showSkeleton = false } = {}) {
     if (showSkeleton) {
       state.loading = true;
-      elements.librarySummary.textContent = "正在扫描本机壁纸…";
+      paint(elements.librarySummary, "textContent", () => t("scanningWallpapers"));
     }
 
     const payload = await api("inventory");
@@ -970,7 +1133,8 @@
   async function loadConfig() {
     const payload = await api("config");
     const config = extractConfig(payload);
-    if (payload.defaults) state.defaultEffects = { ...payload.defaults };
+    if (payload.defaults) state.defaultEffects = { ...DEFAULT_EFFECTS, ...payload.defaults };
+    state.glassQuickStyles = payload.glassQuickStyles ?? {};
     state.config = config;
     state.selectedId = String(
       config.selectedId
@@ -980,7 +1144,8 @@
       ?? "",
     ) || null;
     state.effects = normalizeEffects(config.effects ?? config.appearance ?? config);
-    state.injected = Boolean(config.injected ?? config.isInjected ?? false);
+    const injected = payload.injected ?? config.injected ?? config.isInjected;
+    if (typeof injected === "boolean") state.injected = injected;
     renderEffects();
     renderLibraryControls();
     return payload;
@@ -988,7 +1153,7 @@
 
   async function initialize() {
     hideError();
-    setConnection("loading", "正在连接", "检查本地桥接服务");
+    setConnection("loading", () => t("connecting"), () => t("checkingBridge"));
     state.loading = true;
 
     const [configResult, inventoryResult] = await Promise.allSettled([
@@ -1000,15 +1165,15 @@
       state.loading = false;
       state.inventory = [];
       renderInventory();
-      setConnection("error", "桥接服务离线", "无法读取 Wallpaper Engine 库");
-      showError("无法读取壁纸库", inventoryResult.reason?.message ?? "请确认本地服务仍在运行。");
+      setConnection("error", () => t("bridgeOffline"), () => t("weLibraryReadFailed"));
+      showError(() => t("libraryReadFailed"), () => inventoryResult.reason?.message ?? t("checkLocalService"));
       return;
     }
 
     if (configResult.status === "rejected") {
       state.effects = { ...DEFAULT_EFFECTS };
       renderEffects();
-      toast(`设置读取失败，已使用默认值：${configResult.reason?.message ?? "未知错误"}`, "error");
+      toast(() => t("configReadFailed", { error: configResult.reason?.message ?? t("unknownError") }), "error");
     }
 
     state.connected = true;
@@ -1022,14 +1187,17 @@
     await pollVideoTasks(true);
     setConnection(
       "connected",
-      state.injected ? "已应用到目标" : "本地服务已连接",
-      state.injected ? "当前背景正在与目标应用同步" : `${state.inventory.length} 张壁纸可用`,
+      () => state.injected ? t("appliedToTarget") : t("localServiceConnected"),
+      () => state.injected ? t("wallpaperSyncing") : t("availableWallpapers", { count: state.inventory.length }),
     );
   }
 
   function renderLibraryControls() {
     elements.batchHide.disabled = state.libraryBusy || state.markedIds.size === 0;
-    elements.batchHide.textContent = `${state.hiddenView ? "恢复" : "隐藏"}所选${state.markedIds.size ? ` (${state.markedIds.size})` : ""}`;
+    paint(elements.batchHide, "textContent", () => {
+      const label = t(state.hiddenView ? "restoreSelected" : "hideSelected");
+      return state.markedIds.size ? `${label} (${state.markedIds.size})` : label;
+    });
     elements.restoreAll.disabled = state.libraryBusy || !state.stats.hidden;
     for (const control of [elements.importButton, elements.importRating, elements.hiddenView,
       elements.migrateButton, elements.directoryInput, ...elements.ratingPolicy.querySelectorAll("input")]) {
@@ -1042,8 +1210,8 @@
 
   const videoTasks = { polling: false, requesting: false, closed: false, video: null, cache: null, settingsVersion: 0, settingsSaving: 0 };
   const taskActive = job => job && !["completed", "failed", "cancelled"].includes(job.status);
-  const taskLabels = { queued: "排队", probing: "探测", running: "处理中", verifying: "校验", committing: "提交",
-    cancelling: "等待取消并收尾", stopping: "等待子进程退出", cancelled: "已取消", completed: "已完成", failed: "失败" };
+  const taskLabels = { queued: "queued", probing: "probing", running: "processing", verifying: "verifying", committing: "committing",
+    cancelling: "cancelling", stopping: "stopping", cancelled: "cancelled", completed: "completed", failed: "failed" };
   function renderVideoTasks() {
     const video = videoTasks.video, cache = videoTasks.cache, job = video?.job, migration = cache?.job;
     const busy = videoTasks.requesting || videoTasks.settingsSaving > 0 || taskActive(job) || cache?.busy;
@@ -1053,19 +1221,23 @@
       else if (document.activeElement !== control) control.value = value;
     }
     const capabilities = video?.capabilities;
-    if (capabilities?.available !== null && capabilities?.available !== undefined) $("#videoToolsStatus").textContent = capabilities.available
-      ? `可用编码器：${capabilities.encoders.join("、")}。列出硬件编码器不代表驱动可用，实际失败会尝试软件。`
-      : `工具不可用：${capabilities.error || "video_tool_unavailable"}；继续播放原片，不自动下载。`;
+    if (capabilities?.available !== null && capabilities?.available !== undefined) paint($("#videoToolsStatus"), "textContent", () => capabilities.available
+      ? t("availableEncoders", { encoders: capabilities.encoders.join(t("listSeparator")) })
+      : t("videoToolsUnavailable", { error: capabilities.error || "video_tool_unavailable" }));
     $("#videoJobProgress").value = job?.progress || 0;
-    $("#videoJobStatus").textContent = job ? `${taskLabels[job.status] || job.status} · ${Math.round(job.progress * 100)}%${job.encoder ? ` · ${job.encoder}` : ""}${job.fallback ? " · 已回退软件" : ""}${job.error ? ` · ${job.error}` : ""}` : "没有视频任务";
+    paint($("#videoJobStatus"), "textContent", () => job ? `${t(taskLabels[job.status] || job.status)} · ${Math.round(job.progress * 100)}%${job.encoder ? ` · ${job.encoder}` : ""}${job.fallback ? t("softwareFallback") : ""}${job.error ? ` · ${job.error}` : ""}` : t("noVideoJob"));
     $("#optimizeVideoButton").disabled = busy || currentProject()?.type !== "video" || currentProject()?.eligible === false;
     $("#probeVideoToolsButton").disabled = busy;
     $("#cancelVideoJobButton").disabled = videoTasks.requesting || !job || !["queued", "probing", "running", "verifying"].includes(job.status);
     $("#retryVideoJobButton").disabled = busy || !job || !["failed", "cancelled"].includes(job.status);
     $("#applyOptimizedVideoButton").disabled = busy || job?.status !== "completed" || currentProject()?.id !== job?.projectId;
-    if (cache) $("#cacheDirectoryStatus").textContent = `实际缓存：${cache.actualDirectory}；配置路径：${cache.configuredDirectory || "默认"}${cache.environmentOverride ? "；CWB_CACHE_ROOT 环境覆盖生效，不能迁移" : ""}。源目录始终保留。`;
+    if (cache) paint($("#cacheDirectoryStatus"), "textContent", () => t("cacheLocations", {
+      actual: cache.actualDirectory || t("default"),
+      configured: cache.configuredDirectory || t("default"),
+      override: cache.environmentOverride ? t("cacheOverride") : "",
+    }));
     $("#cacheJobProgress").value = migration?.progress || 0;
-    $("#cacheJobStatus").textContent = migration ? `${taskLabels[migration.status] || migration.status} · ${Math.round(migration.progress * 100)}%${migration.error ? ` · ${migration.error}` : ""}` : "没有缓存迁移任务";
+    paint($("#cacheJobStatus"), "textContent", () => migration ? `${t(taskLabels[migration.status] || migration.status)} · ${Math.round(migration.progress * 100)}%${migration.error ? ` · ${migration.error}` : ""}` : t("noCacheJob"));
     $("#migrateCacheButton").disabled = busy || !cache || cache.environmentOverride;
     $("#cacheDirectoryInput").disabled = busy || cache?.environmentOverride;
     $("#cancelCacheJobButton").disabled = videoTasks.requesting || !migration || !["queued", "running"].includes(migration.status);
@@ -1073,15 +1245,15 @@
     $("#resumeCacheJobButton").disabled = busy || cache?.environmentOverride || !cache?.recovery?.resumable;
   }
   async function pollVideoTasks(force = false) {
-    if (videoTasks.closed || videoTasks.polling || document.hidden || (!force && !$("#videoOptimizationPanel").open
+    if (videoTasks.closed || videoTasks.polling || document.hidden || (!force && $("#videoOptimizationPanel").parentElement.hidden
       && !taskActive(videoTasks.video?.job) && !taskActive(videoTasks.cache?.job))) return;
     videoTasks.polling = true;
     try {
       const [video, cache] = await Promise.allSettled([api("video-jobs"), api("cache")]);
       if (video.status === "fulfilled") videoTasks.video = video.value;
-      else $("#videoToolsStatus").textContent = `视频任务不可用：${video.reason.message}`;
+      else paint($("#videoToolsStatus"), "textContent", () => t("videoJobsUnavailable", { error: video.reason.message }));
       if (cache.status === "fulfilled") videoTasks.cache = cache.value;
-      else $("#cacheDirectoryStatus").textContent = `缓存状态不可用：${cache.reason.message}`;
+      else paint($("#cacheDirectoryStatus"), "textContent", () => t("cacheStatusUnavailable", { error: cache.reason.message }));
       if (!videoTasks.closed) renderVideoTasks();
       // Job completion does not refresh media URLs or change the active source.
     } finally { videoTasks.polling = false; }
@@ -1113,15 +1285,15 @@
       if (version === videoTasks.settingsVersion) {
         state.config.video = confirmed || previous;
         const saved = confirmed && Object.entries(next).every(([key, value]) => confirmed[key] === value);
-        setSaveState("error", saved ? "设置已落盘，应用未确认" : confirmed ? "设置未保存" : "保存状态未确认");
-        toast(saved ? "视频设置已保存，但宿主应用未确认；原播放不会因转码任务自动切换。" : error.message, "error");
+        setSaveState("error", () => saved ? t("appSaveUnconfirmed") : confirmed ? t("settingsNotSaved") : t("saveUnconfirmed"));
+        toast(() => saved ? t("videoSaveUnconfirmed") : error.message, "error");
       }
     } finally { videoTasks.settingsSaving--; renderVideoTasks(); }
   }
 
   async function loadLibraryDirectory() {
     const payload = await api("library");
-    elements.directoryText.textContent = `实际资源目录：${payload.directory}`;
+    paint(elements.directoryText, "textContent", () => t("libraryLocation", { directory: payload.directory }));
     elements.directoryText.title = payload.directory;
   }
 
@@ -1130,8 +1302,8 @@
   }
 
   function renderPlaylistStatus(status = {}) {
-    const labels = { running: "轮播运行中", stopped: "轮播已停止", paused: "用户已暂停", insufficient: "合法候选不足两张，保留当前画面", busy: "资源任务进行中，暂缓轮播", error: "轮播未完成，请重试" };
-    $("#playlistStatusText").textContent = `${labels[status.state] ?? "正在读取"}${status.failedIds?.length ? ` · 跳过 ${status.failedIds.length} 项` : ""}${status.error ? ` · ${status.error}` : ""}`;
+    const labels = { running: "rotationRunning", stopped: "rotationStopped", paused: "pausedByUser", insufficient: "notEnoughCandidates", busy: "rotationBusy", error: "rotationFailed" };
+    paint($("#playlistStatusText"), "textContent", () => `${t(labels[status.state] ?? "loading")}${status.failedIds?.length ? t("skippedPlaylistEntries", { count: status.failedIds.length }) : ""}${status.error ? ` · ${status.error}` : ""}`);
   }
 
   function renderPlaylists() {
@@ -1154,10 +1326,11 @@
     for (const [index, id] of (item?.ids ?? []).entries()) {
       const li = document.createElement("li"); const label = document.createElement("span");
       const project = state.inventory.find((project) => project.id === id);
-      label.textContent = `${index + 1}. ${project?.title ?? "已失效项目"}${project?.eligible === false ? "（规则排除）" : ""}`;
-      label.title = label.textContent; li.append(label);
-      for (const [text, delta] of [["↑", -1], ["↓", 1], ["移除", 0]]) {
-        const button = document.createElement("button"); button.type = "button"; button.textContent = text;
+      paint(label, "textContent", () => `${index + 1}. ${project?.title ?? t("invalidProject")}${project?.eligible === false ? t("projectExcluded") : ""}`);
+      paint(label, "title", () => label.textContent); li.append(label);
+      for (const [text, delta] of [["↑", -1], ["↓", 1], ["remove", 0]]) {
+        const button = document.createElement("button"); button.type = "button";
+        paint(button, "textContent", () => delta === 0 ? t(text) : text);
         button.disabled = state.playlistBusy || state.libraryBusy || (delta !== 0 && (index + delta < 0 || index + delta >= item.ids.length));
         button.addEventListener("click", () => {
           const ids = [...item.ids];
@@ -1190,7 +1363,7 @@
       const result = await api(next ? "playlists/next" : "playlists/manage", { method: "POST", body: JSON.stringify(body) });
       state.config = { ...state.config, ...result.config };
       await syncServerPlayback(result);
-      if (body.action === "import") toast(`WE 列表已导入，未匹配 ${result.unmatchedCount} 项`);
+      if (body.action === "import") toast(() => t("wePlaylistImported", { count: result.unmatchedCount }));
     } catch (error) { toast(error.message, "error"); await loadPlaylists().catch(() => {}); }
     finally { state.playlistBusy = false; window.__cwbPlaylistBusy = false; renderPlaylists(); }
   }
@@ -1230,11 +1403,13 @@
   }
 
   function systemLyricsStatusText(lyric, enabled) {
-    if (!enabled) return '歌词：先启用歌曲读取';
-    if (lyric?.state === 'ready') return `歌词：${lyric.source === 'local' ? '本地 LRC' : lyric.source === 'online' ? '在线同步歌词' : '已加载'}`;
-    return ({ waiting: '歌词：等待当前歌曲', loading: '歌词：读取中', off: '歌词：在线查询未启用，可导入本地 LRC',
-      not_found: '歌词：未找到同步歌词，可导入本地 LRC', unavailable: '歌词：读取失败，可导入本地 LRC' })[lyric?.state] || '歌词：等待当前歌曲';
+    if (!enabled) return t("lyricsEnableTrack");
+    if (lyric?.state === 'ready') return t("lyricsSource", { source: lyric.source === 'local' ? t("localLrc") : lyric.source === 'online' ? t("onlineLyrics") : t("lyricsLoaded") });
+    return ({ waiting: t("lyricsWaiting"), loading: t("lyricsLoading"), off: t("lyricsOffline"),
+      not_found: t("lyricsNotFound"), unavailable: t("lyricsUnavailable") })[lyric?.state] || t("lyricsWaiting");
   }
+
+  const mediaSourceLabels = { off: "off", starting: "mediaStarting", ready: "sourceActive", unavailable: "mediaUnavailable" };
 
   let systemMediaSnapshot = null, systemMediaPolling = false, systemMediaClosed = false, nextSystemMediaPoll = 0;
   async function pollSystemMedia() {
@@ -1250,11 +1425,17 @@
       state.effects.onBattery = snapshot.power.onBattery === true;
       if (powerChanged) { previewSwitcher.update(); playVideoIfNeeded(); updateNowPlaying(); }
       const policy = cwbMedia.resolvePlayback(state.effects, { hidden: document.hidden === true, occluded: snapshot.occluded === true });
-      $("#playbackPolicyStatus").textContent = policy.playing ? "壁纸播放中" : `壁纸暂停：${policy.reasons.map(value => ({ user: "手动", hidden: "窗口隐藏", occluded: "窗口被遮挡", battery: "电池供电" })[value] || value).join("、")}`;
-      $("#systemMediaStatus").textContent = `频谱：${snapshot.sources.audio}；媒体：${snapshot.sources.media}`;
-      $("#systemMediaTrack").textContent = snapshot.track ? `${snapshot.track.title} — ${snapshot.track.artist} (${Math.floor(snapshot.track.position)}/${Math.floor(snapshot.track.duration)}秒)` : "没有当前歌曲";
+      const pauseReasons = { user: "userPause", hidden: "hiddenWindow", occluded: "coveredWindow", battery: "batteryPower" };
+      paint($("#playbackPolicyStatus"), "textContent", () => policy.playing
+        ? t("wallpaperPlaying")
+        : t("wallpaperPaused", { reasons: policy.reasons.map(value => t(pauseReasons[value] ?? value)).join(t("listSeparator")) }));
+      paint($("#systemMediaStatus"), "textContent", () => t("systemMediaSources", {
+        audio: t(mediaSourceLabels[snapshot.sources.audio] ?? "mediaUnavailable"),
+        media: t(mediaSourceLabels[snapshot.sources.media] ?? "mediaUnavailable"),
+      }));
+      paint($("#systemMediaTrack"), "textContent", () => snapshot.track ? t("trackTiming", { title: snapshot.track.title, artist: snapshot.track.artist, position: Math.floor(snapshot.track.position), duration: Math.floor(snapshot.track.duration) }) : t("noTrack"));
       $("#systemMediaLyrics").textContent = snapshot.lyric.text;
-      $("#systemLyricsStatus").textContent = systemLyricsStatusText(snapshot.lyric, state.config.media?.nowPlaying === true);
+      paint($("#systemLyricsStatus"), "textContent", () => systemLyricsStatusText(snapshot.lyric, state.config.media?.nowPlaying === true));
       const cover = $("#systemMediaCover"), thumbnail = snapshot.inputs.find(input => input.op === "mediaThumbnail")?.value.thumbnail;
       if (thumbnail) { if (cover.getAttribute("src") !== thumbnail) cover.src = thumbnail; cover.hidden = false; }
       else { cover.removeAttribute("src"); cover.hidden = true; }
@@ -1295,21 +1476,21 @@
     updateNowPlaying();
     try {
       await persistConfig();
-      setSaveState("saving", "资源任务进行中…");
+      setSaveState("saving", () => t("libraryTaskRunning"));
       await operation();
       state.markedIds.clear();
       await loadConfig();
       await loadInventory();
       showProjectMedia(currentProject());
       await loadLibraryDirectory();
-      setSaveState("saved", "资源设置已保存");
+      setSaveState("saved", () => t("librarySaved"));
     } catch (error) {
       // A host-sync error can happen after a disk commit; re-read, never assume rollback.
       await loadConfig().catch(() => {});
       await loadInventory().catch(() => {});
       showProjectMedia(currentProject());
-      setSaveState("error", "资源操作未完成");
-      showError("资源操作未完成", error.message);
+      setSaveState("error", () => t("libraryOperationFailed"));
+      showError(() => t("libraryOperationFailed"), error.renderMessage ?? error.message);
     } finally {
       state.libraryBusy = false;
       state.activeJobId = null;
@@ -1322,7 +1503,8 @@
   function manageLibrary(action, ids = [], extra = {}) {
     return libraryOperation(async () => {
       const payload = await api("library/manage", { method: "POST", body: JSON.stringify({ action, ids, ...extra }) });
-      toast(payload.cleanupPending ? "已移除索引，磁盘清理未完成；保留文件待处理" : "资源设置已保存");
+      const warned = warnHostSync(payload);
+      if (payload.cleanupPending || !warned) toast(() => payload.cleanupPending ? t("cleanupPending") : t("librarySaved"));
     });
   }
 
@@ -1330,7 +1512,7 @@
     // Native window.confirm is blocked by the desktop iframe's sandbox.
     const dialog = elements.confirmDialog;
     if (dialog.open) return Promise.resolve(false);
-    elements.confirmMessage.textContent = message;
+    paint(elements.confirmMessage, "textContent", message);
     dialog.returnValue = "cancel";
     return new Promise((resolve) => {
       dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
@@ -1342,7 +1524,11 @@
     elements.assetTask.hidden = false;
     elements.taskProgress.max = Math.max(job.total, 1);
     elements.taskProgress.value = job.bytes;
-    elements.taskText.textContent = `${label} · ${Math.round(job.bytes / Math.max(job.total, 1) * 100)}% · ${job.status}`;
+    paint(elements.taskText, "textContent", () => {
+      const status = t(taskLabels[job.status] || job.status);
+      const detail = job.status === "failed" ? libraryError(job.errorCode, job.error) : null;
+      return `${resolveText(label)} · ${Math.round(job.bytes / Math.max(job.total, 1) * 100)}% · ${status}${detail ? ` · ${detail}` : ""}`;
+    });
     elements.cancelTask.disabled = !job.cancellable;
   }
 
@@ -1373,7 +1559,8 @@
           });
           paintJob(payload.job, file.name);
           if (payload.job.status === "cancelled") { state.cancelBatch = true; break; }
-          if (payload.job.status !== "completed") throw new Error(payload.job.error || "导入失败");
+          if (payload.job.status !== "completed") throw localizedError(() =>
+            libraryError(payload.job.errorCode, payload.job.error || t("importFailed")));
           completed += 1;
         } catch (error) {
           await api(`library/jobs/${job.id}/cancel`, { method: "POST", body: "{}" }).catch(() => {});
@@ -1382,35 +1569,37 @@
             if (payload) paintJob(payload.job, file.name);
             break;
           }
-          throw new Error(`已完成 ${completed} / ${files.length} 个；${file.name} 未完成：${error.message}`);
+          throw localizedError(() => t("importFileFailed", {
+            completed, total: files.length, file: file.name, error: error.renderMessage?.() ?? error.message,
+          }));
         } finally {
           window.clearInterval(timer);
           state.activeJobId = null;
         }
       }
-      toast(`${state.cancelBatch ? "已取消后续导入" : "导入完成"}：${completed} / ${files.length} 个`);
+      toast(() => t("importResult", { status: state.cancelBatch ? t("importCancelled") : t("importComplete"), completed, total: files.length }));
     });
   }
 
   async function migrateLibrary() {
     const directory = elements.directoryInput.value.trim();
-    if (!directory || !await confirmLibrary("复制已导入资源并切换目录？旧目录保留用于回退，未知文件和 WE 源文件不动。")) return;
+    if (!directory || !await confirmLibrary(() => t("confirmMoveLibrary"))) return;
     return libraryOperation(async () => {
       const { job } = await api("library/jobs", { method: "POST", body: JSON.stringify({ kind: "migrate", directory }) });
       state.activeJobId = job.id;
       let current = job;
       const deadline = Date.now() + 24 * 60 * 60 * 1000;
       while (!["completed", "failed", "cancelled"].includes(current.status) && Date.now() < deadline) {
-        paintJob(current, "资源目录迁移");
+        paintJob(current, () => t("libraryMigration"));
         await new Promise((resolve) => window.setTimeout(resolve, 500));
         current = (await api(`library/jobs/${job.id}`)).job;
       }
-      paintJob(current, "资源目录迁移");
+      paintJob(current, () => t("libraryMigration"));
       if (current.status !== "completed") {
         await api(`library/jobs/${job.id}/cancel`, { method: "POST", body: "{}" }).catch(() => {});
-        throw new Error(current.error || "迁移已取消或超时，原目录仍有效");
+        throw localizedError(() => libraryError(current.errorCode, current.error || t("libraryMigrationInterrupted")));
       }
-      toast("目录已切换；旧文件保留供回退");
+      toast(() => t("libraryMigrationDone"));
     });
   }
 
@@ -1433,11 +1622,11 @@
       await loadInventory({ showSkeleton: true });
       const selected = currentProject();
       if (selected) showProjectMedia(selected);
-      setConnection("connected", "扫描完成", `${state.inventory.length} 张壁纸可用`);
-      toast(responseMessage(payload, `已找到 ${state.inventory.length} 张壁纸`));
+      setConnection("connected", () => t("scanComplete"), () => t("availableWallpapers", { count: state.inventory.length }));
+      toast(() => responseMessage(payload, t("wallpapersFound", { count: state.inventory.length })));
     } catch (error) {
-      setConnection("error", "扫描失败", "无法访问 Wallpaper Engine 本地库");
-      showError("重新扫描失败", error.message);
+      setConnection("error", () => t("scanFailed"), () => t("cannotAccessWe"));
+      showError(() => t("rescanFailed"), error.message);
     } finally {
       setBusy(elements.rescanButton, false);
       elements.refreshLibraryButton.classList.remove("is-spinning");
@@ -1448,21 +1637,21 @@
   async function injectCodex() {
     const project = currentProject();
     if (!project) {
-      toast("请先选择一张壁纸", "error");
+      toast(() => t("chooseFirst"), "error");
       return;
     }
 
     setBusy(elements.injectButton, true);
-    setConnection("loading", "正在注入目标应用", "连接桌面窗口并应用背景");
+    setConnection("loading", () => t("injecting"), () => t("injectingDetail"));
     try {
       await persistConfig();
       const payload = await invokeAction("inject", { selectedId: project.id });
       state.injected = true;
-      setConnection("connected", "已注入目标应用", `${project.title} · 效果实时同步`);
-      toast(responseMessage(payload, "背景已成功注入目标应用"));
+      setConnection("connected", () => t("injected"), () => t("liveSyncWallpaper", { title: project.title }));
+      toast(() => responseMessage(payload, t("injectionSuccess")));
     } catch (error) {
-      setConnection("error", "注入失败", "目标应用窗口未连接");
-      showError("无法注入目标应用", error.message);
+      setConnection("error", () => t("injectionFailed"), () => t("targetDisconnected"));
+      showError(() => t("cannotInject"), error.message);
     } finally {
       setBusy(elements.injectButton, false);
       elements.injectButton.disabled = !currentProject();
@@ -1474,36 +1663,36 @@
     setBusy(elements.engineRetryButton, true);
     try {
       const preview = project.scenePreviewAvailable ? await showProjectMedia(project, { force: true }) : null;
-      if (preview && !preview.ok) throw new Error("工作台 Scene 预览重试未就绪，已保留原画面。");
+      if (preview && !preview.ok) throw new Error(t("scenePreviewRetryFailed"));
       // A local preview retry must not implicitly attach to an unrelated host.
       let payload = null;
       if (state.injected) {
         try { payload = await invokeAction("retry-engine", { projectId: project.id }); }
         catch (error) {
           if (error.message === "gpu_source_not_failed") {
-            toast("工作台场景已重新加载；当前宿主场景未发生故障，无需重试");
+            toast(() => t("sceneReloadedHostHealthy"));
             return;
           }
           throw error;
         }
       }
-      toast(responseMessage(payload, "工作台场景已重新加载；目标宿主状态单独验收"));
-    } catch (error) { showError("场景重试未完成", error.message); }
+      toast(() => responseMessage(payload, t("sceneReloaded")));
+    } catch (error) { showError(() => t("sceneRetryIncomplete"), error.message); }
     finally { setBusy(elements.engineRetryButton, false); }
   }
 
   async function restoreCodex() {
     setBusy(elements.restoreButton, true);
-    setConnection("loading", "正在恢复", "移除目标应用背景与视觉效果");
+    setConnection("loading", () => t("restoring"), () => t("removingEffects"));
     try {
       const payload = await invokeAction("restore");
       state.injected = false;
       await loadPlaylists();
-      setConnection("connected", "已恢复官方外观", "本地预览仍会保留");
-      toast(responseMessage(payload, "已恢复官方外观"));
+      setConnection("connected", () => t("appearanceRestored"), () => t("keepsLocalPreview"));
+      toast(() => responseMessage(payload, t("appearanceRestored")));
     } catch (error) {
-      setConnection("error", "恢复失败", "未能移除已注入效果");
-      showError("无法恢复官方外观", error.message);
+      setConnection("error", () => t("restoreFailed"), () => t("effectsRemain"));
+      showError(() => t("cannotRestore"), error.message);
     } finally {
       setBusy(elements.restoreButton, false);
     }
@@ -1526,6 +1715,7 @@
   async function togglePlayback(forceValue = null) {
     state.effects.playing = forceValue == null ? !state.effects.playing : Boolean(forceValue);
     renderEffects();
+    if (document.documentElement.dataset.cwbDesktopEmbedded === "true") return savePlaybackIntent();
     scheduleConfigSave();
     try {
       await invokeAction(state.effects.playing ? "play" : "pause", { selectedId: state.selectedId });
@@ -1535,7 +1725,32 @@
   }
 
   function bindEvents() {
-    $("#videoOptimizationPanel").addEventListener("toggle", () => void pollVideoTasks(true));
+    for (const button of $$("[data-glass-style]")) button.addEventListener("click", () => {
+      const style = state.glassQuickStyles[button.dataset.glassStyle];
+      if (!style || button.getAttribute("aria-pressed") === "true") return;
+      Object.assign(state.effects, style);
+      renderEffects();
+      window.clearTimeout(state.saveTimer);
+      state.effectsDirty = true;
+      void persistConfig().catch((error) => toast(error.message, "error"));
+    });
+    elements.favoritesFilter.addEventListener("click", () => {
+      state.favoritesOnly = !state.favoritesOnly;
+      elements.favoritesFilter.setAttribute("aria-pressed", String(state.favoritesOnly));
+      elements.favoritesFilter.classList.toggle("is-active", state.favoritesOnly);
+      state.libraryPage = 1;
+      renderInventory();
+    });
+    elements.librarySort.value = state.librarySort;
+    elements.librarySort.addEventListener("change", () => {
+      state.librarySort = elements.librarySort.value;
+      try { window.localStorage.setItem(librarySortKey, state.librarySort); } catch { /* Keep the session choice. */ }
+      state.libraryPage = 1;
+      renderInventory();
+    });
+    window.addEventListener("cwb-workbench-locale-change", () => {
+      if (["name", "type"].includes(state.librarySort)) renderInventory();
+    });
     window.setInterval(() => void pollVideoTasks(), 1000);
     for (const control of $$('[data-video]')) control.addEventListener("change", () => {
       const value = control.type === "checkbox" ? control.checked : control.dataset.video === "fpsCap" ? Number(control.value) : control.value;
@@ -1557,13 +1772,13 @@
     });
     $("#migrateCacheButton").addEventListener("click", async () => {
       const directory = $("#cacheDirectoryInput").value.trim();
-      if (directory && await confirmLibrary("仅复制受管缓存并校验、切换目录，保留源缓存及未知文件。继续？")) void videoTaskOperation("cache/jobs", { directory });
+      if (directory && await confirmLibrary(() => t("confirmMoveCache"))) void videoTaskOperation("cache/jobs", { directory });
     });
     $("#resumeCacheJobButton").addEventListener("click", () => void videoTaskOperation("cache/resume"));
-    $("#playlistCreateButton").addEventListener("click", () => playlistOperation({ action: "create", name: $("#playlistNameInput").value || "新列表" }));
+    $("#playlistCreateButton").addEventListener("click", () => playlistOperation({ action: "create", name: $("#playlistNameInput").value || t("newPlaylist") }));
     $("#playlistRenameButton").addEventListener("click", () => playlistOperation({ action: "update", id: activePlaylist()?.id, name: $("#playlistNameInput").value }));
     $("#playlistDeleteButton").addEventListener("click", async () => {
-      if (await confirmLibrary("仅删除播放列表，不删除任何壁纸文件。继续？")) await playlistOperation({ action: "delete", id: activePlaylist()?.id });
+      if (await confirmLibrary(() => t("confirmDeletePlaylist"))) await playlistOperation({ action: "delete", id: activePlaylist()?.id });
     });
     for (const [id, marked] of [["playlistAddCurrentButton", false], ["playlistAddMarkedButton", true]]) $("#" + id).addEventListener("click", () => {
       const item = activePlaylist(); if (!item) return;
@@ -1580,7 +1795,7 @@
     $("#playlistImportInput").addEventListener("change", async () => {
       const file = $("#playlistImportInput").files[0]; $("#playlistImportInput").value = "";
       if (!file) return;
-      if (file.size > 512 * 1024) { toast("WE JSON 超过 512 KiB 上限", "error"); return; }
+      if (file.size > 512 * 1024) { toast(() => t("playlistFileTooLarge"), "error"); return; }
       await playlistOperation(async () => ({ action: "import", value: await file.text() }));
     });
     window.setInterval(() => void pollPlayback(), 1500);
@@ -1591,15 +1806,15 @@
     for (const button of $$('[data-media-command]')) button.addEventListener("click", async () => {
       const sessionId = systemMediaSnapshot?.sessionId; button.disabled = true;
       try { await api("media/control", { method: "POST", body: JSON.stringify({ command: button.dataset.mediaCommand, sessionId }) }); }
-      catch { toast("播放器控制不可用或当前播放器已切换", "error"); }
+      catch { toast(() => t("mediaControlUnavailable"), "error"); }
       finally { void pollSystemMedia(); }
     });
     $("#systemLyricsInput")?.addEventListener("change", async () => {
       const input = $("#systemLyricsInput"), file = input.files[0], snapshot = systemMediaSnapshot; input.value = "";
       if (!file || !snapshot?.trackKey) return;
-      if (file.size > 131072) { toast("歌词超过 128 KiB 上限", "error"); return; }
-      try { await api("media/lyrics", { method: "POST", body: JSON.stringify({ lrc: await file.text(), sessionId: snapshot.sessionId, trackKey: snapshot.trackKey }) }); toast("本地歌词已保存"); }
-      catch { toast("歌词保存失败或歌曲已切换", "error"); }
+      if (file.size > 131072) { toast(() => t("lyricFileTooLarge"), "error"); return; }
+      try { await api("media/lyrics", { method: "POST", body: JSON.stringify({ lrc: await file.text(), sessionId: snapshot.sessionId, trackKey: snapshot.trackKey }) }); toast(() => t("lyricsSaved")); }
+      catch { toast(() => t("lyricsSaveFailed"), "error"); }
     });
     for (const control of $$('[data-effect]')) {
       const update = () => {
@@ -1643,7 +1858,7 @@
       if (!button) return;
       state.filter = button.dataset.filter;
       state.libraryPage = 1;
-      $$(".filter-chip").forEach((chip) => chip.classList.toggle("is-active", chip === button));
+      elements.typeFilters.querySelectorAll("[data-filter]").forEach((chip) => chip.classList.toggle("is-active", chip === button));
       renderInventory();
     });
 
@@ -1670,7 +1885,7 @@
       state.cancelBatch = true;
       elements.cancelTask.disabled = true;
       if (state.activeJobId) {
-        try { const payload = await api(`library/jobs/${state.activeJobId}/cancel`, { method: "POST", body: "{}" }); paintJob(payload.job, "取消任务"); }
+        try { const payload = await api(`library/jobs/${state.activeJobId}/cancel`, { method: "POST", body: "{}" }); paintJob(payload.job, () => t("cancelTask")); }
         catch (error) { toast(error.message, "error"); }
       }
     });
@@ -1691,8 +1906,9 @@
     elements.resetEffectsButton.addEventListener("click", () => {
       state.effects = normalizeEffects(state.defaultEffects);
       renderEffects();
-      scheduleConfigSave();
-      toast("显示设置已重置");
+      if (document.documentElement.dataset.cwbDesktopEmbedded === "true") void savePlaybackIntent();
+      else scheduleConfigSave();
+      toast(() => t("displayReset"));
     });
 
     elements.injectButton.addEventListener("click", injectCodex);
@@ -1703,7 +1919,7 @@
       const map = { ...state.config.engineFallbacks };
       if (select.value) map[project.id] = { staticId: select.value }; else delete map[project.id];
       select.disabled = true;
-      try { await persistConfig({ engineFallbacks: map }); toast("静态回退已保存"); }
+      try { await persistConfig({ engineFallbacks: map }); toast(() => t("staticFallbackSaved")); }
       catch (error) { toast(error.message, "error"); }
       finally { updateNowPlaying(); }
     });
@@ -1740,12 +1956,12 @@
     });
     window.addEventListener("cwb-desktop-injection-change", (event) => {
       state.injected = event.detail?.injected === true;
-      const hostName = event.detail?.hostName || "目标应用";
+      const hostNames = event.detail?.hostNames ?? (event.detail?.hostName ? [event.detail.hostName] : []);
       const project = currentProject();
       setConnection(
         "connected",
-        state.injected ? `已注入 ${hostName}` : "已恢复官方外观",
-        state.injected && project ? `${project.title} · 效果实时同步` : `${state.inventory.length} 张壁纸可用`,
+        () => state.injected ? t("injectedInto", { host: hostNames.join(t("listSeparator")) || t("targetApp") }) : t("appearanceRestored"),
+        () => state.injected && project ? t("liveSyncWallpaper", { title: project.title }) : t("availableWallpapers", { count: state.inventory.length }),
       );
     });
     window.addEventListener("pagehide", () => {
@@ -1772,8 +1988,9 @@
       previewModeSwitch.addEventListener("click", (event) => {
         const button = event.target.closest("[data-preview-mode]");
         if (!button) return;
-        const mode = button.dataset.previewMode;
-        codexOverlayPreview.hidden = mode !== "codex";
+        state.previewMode = button.dataset.previewMode;
+        codexOverlayPreview.hidden = state.previewMode !== "codex";
+        updateWelcomeCard(currentProject());
         for (const item of previewModeSwitch.querySelectorAll("[data-preview-mode]")) {
           item.setAttribute("aria-pressed", String(item === button));
         }
@@ -1796,11 +2013,7 @@
           button.tabIndex = selected ? 0 : -1;
         }
         for (const panel of panels) panel.hidden = panel.dataset.settingsTab !== tabName;
-        if (tabName === "music") $("#systemMediaPanel").open = true;
-        if (tabName === "video") {
-          $("#videoOptimizationPanel").open = true;
-          void pollVideoTasks(true);
-        }
+        if (tabName === "video") void pollVideoTasks(true);
         if (scroll) settingsPanel.scrollTop = 0;
       };
       const syncAuthorTabIndicator = () => {

@@ -4,6 +4,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { workbenchI18n } from '../test-support/desktop-ui.mjs';
 import { MediaMiddleware } from '../bridge-runtime/src/media-middleware.mjs';
 import { LyricsStore } from '../bridge-runtime/src/media-lyrics.mjs';
 
@@ -76,7 +77,7 @@ test('lookup reports off, loading result source, not-found and service failure w
 test('workbench lyrics state text distinguishes opt-out, local, online, no result and failure', async () => {
   const source = await readFile(new URL('../bridge-runtime/public/app.js', import.meta.url), 'utf8');
   const fn = source.match(/  function systemLyricsStatusText\([\s\S]*?\n  \}/)?.[0]; assert.ok(fn);
-  const text = vm.runInNewContext(fn + '\nsystemLyricsStatusText');
+  const text = vm.runInNewContext(fn + '\nsystemLyricsStatusText', { t: workbenchI18n().t });
   assert.match(text({ state: 'ready', source: 'local' }, true), /本地/);
   assert.match(text({ state: 'ready', source: 'online' }, true), /在线/);
   assert.match(text({ state: 'not_found' }, true), /未找到/);

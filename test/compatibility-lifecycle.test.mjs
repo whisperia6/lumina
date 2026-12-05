@@ -975,6 +975,20 @@ test("CLI config ignores a detached or deferred host as evidence of application 
   assert.equal((await serverOptions.onConfigChange()).status, "updated:1");
 });
 
+test("CLI reports both hosts when one live renderer fails to sync saved settings", async () => {
+  const { serverOptions } = await cliHarness({
+    onUpdate: ({ hostType }) => hostType === "codex"
+      ? { sessions: 1, failed: 0 }
+      : { sessions: 0, failed: 1 },
+  });
+  await serverOptions.onAction("inject", { hostType: "codex", port: 9335 });
+  await serverOptions.onAction("inject", { hostType: "antigravity", port: 9336 });
+  assert.deepEqual(JSON.parse(JSON.stringify((await serverOptions.onConfigChange()).hostSync)), [
+    { hostType: "codex", status: "updated" }, { hostType: "antigravity", status: "failed" },
+  ]);
+  assert.equal(serverOptions.getInjectionStatus().injectorActive, true);
+});
+
 test("CLI uses trusted compatibility builders, validates adaptive and preserves safe mode across config updates", async () => {
   const { serverOptions, injections, closings } = await cliHarness();
   await assert.rejects(serverOptions.onAction("inject", { adaptive: "false" }), /兼容模式必须是布尔值/);

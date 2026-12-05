@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { lstatSync, unlinkSync } from 'node:fs';
+import { link, lstat, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { digestFile, readCacheJson } from './managed-cache.mjs';
+import { canonicalManagedDirectory, sameManagedPath } from './managed-directory.mjs';
 import { videoIdentity } from './video-stream.mjs';
 import { VideoTools } from './video-tools.mjs';
 
 const fail = (message, statusCode = 409) => Object.assign(Error(message), { statusCode });
+const sameIdentity = (a, b) => a.dev === b.dev && a.ino === b.ino;
+const cacheConflict = () => fail('video_cache_conflict');
 const allowedEncoders = ['auto', 'software', 'h264_nvenc', 'h264_qsv', 'h264_amf'];
 export function videoOptions(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['fpsCap', 'encoder'].includes(k))) throw fail('video_options_invalid', 400);
@@ -54,11 +58,15 @@ export class VideoOptimizer {
   }
   async optimizedFile(id, file, options = {}) {
     const normalized = videoOptions(options), source = await sourceKey(file, normalized);
+    return this.#committedFile(source);
+  }
+  async #committedFile(source) {
     try {
       const manifest = await this.#cache.resolve(`video/${source.key}.json`);
       const data = await readCacheJson(manifest, 16 * 1024);
-      if (data.schemaVersion !== 1 || data.sourceIdentity !== source.identity || data.key !== source.key
-        || !/^[a-f0-9]{64}$/.test(data.hash) || !Number.isSafeInteger(data.size) || data.size <= 0) return null;
+      if (data?.schemaVersion !== 1 || data.sourceIdentity !== source.identity || data.key !== source.key
+        || typeof data.hash !== 'string' || !/^[a-f0-9]{64}$/.test(data.hash)
+        || !Number.isSafeInteger(data.size) || data.size <= 0) return null;
       const output = await this.#cache.resolve(`video/${source.key}.mp4`), outputInfo = await lstat(output);
       if (outputInfo.size !== data.size) return null;
       const identity = videoIdentity(outputInfo), verifiedKey = `${output}:${identity}:${data.hash}`;
@@ -73,6 +81,45 @@ export class VideoOptimizer {
       throw error;
     }
   }
+  async #clearIncompletePublication(key) {
+    try {
+      const directory = await this.#cache.directory('video');
+      const identity = await lstat(directory, { bigint: true });
+      if (!identity.isDirectory() || identity.isSymbolicLink()) throw cacheConflict();
+      const entries = [];
+      for (const extension of ['json', 'mp4']) {
+        const relative = `video/${key}.${extension}`;
+        const file = await this.#cache.resolve(relative).catch(error => {
+          if (error.code === 'ENOENT') return null;
+          throw error;
+        });
+        if (file) entries.push({ file, info: await lstat(file, { bigint: true }) });
+      }
+      // Invalidate the manifest first; leaving only an MP4 is safe to retry.
+      for (const { file, info } of entries) {
+        if (!info.isFile() || info.isSymbolicLink() || !sameManagedPath(path.dirname(file), directory)
+          || !sameManagedPath(file, await realpath(file))) throw cacheConflict();
+        const handle = await open(file, 'r');
+        try {
+          const opened = await handle.stat({ bigint: true });
+          if (!opened.isFile() || !sameIdentity(opened, info)
+            || !sameManagedPath(file, await realpath(file))
+            || !sameManagedPath(directory, await canonicalManagedDirectory(directory, cacheConflict))) throw cacheConflict();
+          // Keep the final identity checks and unlink in the same JS turn.
+          const entry = lstatSync(file, { bigint: true });
+          const parent = lstatSync(directory, { bigint: true });
+          if (!parent.isDirectory() || parent.isSymbolicLink() || !sameIdentity(parent, identity)
+            || !entry.isFile() || entry.isSymbolicLink() || !sameIdentity(entry, opened)) throw cacheConflict();
+          unlinkSync(file);
+        } finally {
+          await handle.close();
+        }
+      }
+    } catch (error) {
+      if (error.code === 'ENOENT' || ['cache_unsafe_file', 'cache_unsafe_directory'].includes(error.message)) throw cacheConflict();
+      throw error;
+    }
+  }
   async #run(job, release) {
     let temporary = null, metadataTemp = null, published = null;
     const cleanup = async () => {
@@ -83,10 +130,12 @@ export class VideoOptimizer {
       const signal = job.controller.signal; signal.throwIfAborted();
       const file = await this.#getSource(job.projectId); if (!file) throw fail('video_unavailable', 404);
       const source = await sourceKey(file, job.options); signal.throwIfAborted();
-      if (await this.optimizedFile(job.projectId, source.file, job.options)) {
+      if (await this.#committedFile(source)) {
         signal.throwIfAborted(); job.result = { reused: true, originalRetained: true, cacheKey: source.key };
         job.progress = 1; job.status = 'completed'; return;
       }
+      signal.throwIfAborted();
+      await this.#clearIncompletePublication(source.key);
       job.status = 'probing'; const capabilities = await this.tools.probeCapabilities({ signal }); signal.throwIfAborted();
       if (!capabilities.available) throw fail(capabilities.error || 'video_tool_unavailable');
       const input = await this.tools.probe(source.file, signal), directory = await this.#cache.directory('video');

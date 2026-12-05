@@ -1,12 +1,23 @@
+import { desktopText, isDesktopLocale, normalizeLocale } from "../desktop-i18n.mjs";
+
 const api = window.cwbDesktop;
 const CONTROL_CHANNEL = "cwb-control";
 const CONTROL_READY_TIMEOUT_MS = 10_000;
-const CONTROL_FLUSH_TIMEOUT_MS = 7_000;
+// The embedded handshake can wait for Scene preview readiness before saving.
+const CONTROL_FLUSH_TIMEOUT_MS = 180_000;
 const WORKBENCH_THEME_KEY = "cwb.workbench.theme";
+const WORKBENCH_LOCALE_KEY = "lumina.workbench.locale";
 
 function savedWorkbenchTheme() {
   try { return window.localStorage.getItem(WORKBENCH_THEME_KEY) === "light" ? "light" : "dark"; }
   catch { return "dark"; }
+}
+function initialLocale() {
+  try {
+    const choice = window.localStorage.getItem(WORKBENCH_LOCALE_KEY);
+    if (isDesktopLocale(choice)) return choice;
+  } catch { /* Fall back to the system language. */ }
+  return normalizeLocale(window.navigator?.language);
 }
 const elements = {
   controlFrame: document.querySelector("#controlFrame"),
@@ -16,6 +27,7 @@ const elements = {
 };
 if (api.windowChrome === true) elements.desktopTitlebar.hidden = false;
 let titlebarThemeRevision = 0;
+let localeRevision = 0;
 const state = {
   installations: [],
   activeInjectionTargets: [],
@@ -24,8 +36,9 @@ const state = {
   portsByHost: {},
   defaultPortsByHost: { codex: 9335, antigravity: 9336 },
   adaptive: true,
+  desktopStartup: null,
   busy: false,
-  feedback: "选择壁纸后，点击应用即可生效",
+  feedback: () => t("applyTip"),
   feedbackTone: "idle",
   controlUrl: null,
   controlReady: false,
@@ -33,7 +46,13 @@ const state = {
   requestSequence: 0,
   flushRequests: new Map(),
   workbenchTheme: savedWorkbenchTheme(),
+  locale: initialLocale(),
+  localePreference: null,
+  connection: "connecting",
+  placeholder: ["startingWorkbench", () => t("firstScan")],
 };
+const t = (key, params) => desktopText(state.locale, key, params);
+const resolveText = text => typeof text === "function" ? text() : text;
 
 function applyWorkbenchTheme(theme) {
   if (theme !== "light" && theme !== "dark") return;
@@ -49,6 +68,7 @@ function applyWorkbenchTheme(theme) {
   }
 }
 applyWorkbenchTheme(state.workbenchTheme);
+paintShellLocale();
 
 function delay(milliseconds) {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
@@ -57,7 +77,7 @@ function delay(milliseconds) {
 function normalizePort(value) {
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    throw new Error("CDP 端口必须在 1024 到 65535 之间");
+    throw new Error(t("invalidPort"));
   }
   return port;
 }
@@ -65,23 +85,63 @@ function normalizePort(value) {
 function trustedControlUrl(rawUrl) {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1" || parsed.username || parsed.password) {
-    throw new Error("壁纸工作台地址不是受信任的本机回环地址");
+    throw new Error(t("untrustedControlUrl"));
   }
   return parsed.href;
 }
 
 function setTitlebarConnection(connection) {
+  state.connection = connection;
   if (api.windowChrome !== true) return;
-  const labels = { connecting: "正在连接本地服务", connected: "本地服务已连接", disconnected: "本地服务连接已断开", error: "本地服务连接失败" };
   elements.desktopConnectionStatus.dataset.state = connection;
-  elements.desktopConnectionStatus.textContent = labels[connection];
+  elements.desktopConnectionStatus.textContent = t(connection);
 }
 
-function showPlaceholder(title, detail, connection = "connecting") {
+function paintPlaceholder() {
+  const [key, detail] = state.placeholder;
+  elements.controlPlaceholder.querySelector("strong").textContent = t(key);
+  elements.controlPlaceholder.querySelector("p").textContent = resolveText(detail);
+}
+
+function showPlaceholder(key, detail, connection = "connecting") {
+  state.placeholder = [key, detail];
   elements.controlPlaceholder.hidden = false;
-  elements.controlPlaceholder.querySelector("strong").textContent = title;
-  elements.controlPlaceholder.querySelector("p").textContent = detail;
+  paintPlaceholder();
   setTitlebarConnection(connection);
+}
+
+function paintShellLocale() {
+  if (document.documentElement) document.documentElement.lang = state.locale;
+  elements.controlFrame.title = t("settingsFrame");
+  setTitlebarConnection(state.connection);
+  paintPlaceholder();
+}
+
+function acceptDesktopLocale({ locale, resolvedLocale }) {
+  if (!isDesktopLocale(resolvedLocale)) return;
+  state.locale = resolvedLocale;
+  state.localePreference = locale;
+  try {
+    if (isDesktopLocale(locale)) window.localStorage.setItem(WORKBENCH_LOCALE_KEY, locale);
+    else window.localStorage.removeItem(WORKBENCH_LOCALE_KEY);
+  } catch { /* Main-process settings remain authoritative. */ }
+  paintShellLocale();
+}
+
+async function saveWorkbenchLocale(locale) {
+  if (!isDesktopLocale(locale)) return;
+  const revision = ++localeRevision;
+  let saved = true;
+  try {
+    acceptDesktopLocale(await api.setLocale(locale));
+  } catch {
+    saved = false;
+  }
+  if (revision !== localeRevision) return;
+  postToControl({ type: "desktop-feedback", feedback: resolveText(state.feedback), feedbackTone: state.feedbackTone });
+  postToControl({
+    type: "desktop-locale", locale: state.localePreference, resolvedLocale: state.locale, saved,
+  });
 }
 
 function desktopPayload() {
@@ -93,10 +153,13 @@ function desktopPayload() {
     portsByHost: state.portsByHost,
     defaultPortsByHost: state.defaultPortsByHost,
     adaptive: state.adaptive,
+    desktopStartup: state.desktopStartup,
     busy: state.busy,
-    feedback: state.feedback,
+    feedback: resolveText(state.feedback),
     feedbackTone: state.feedbackTone,
     workbenchTheme: state.workbenchTheme,
+    locale: state.localePreference,
+    resolvedLocale: state.locale,
   };
 }
 
@@ -127,6 +190,7 @@ function updateDesktopState(payload = {}) {
   if (Number.isInteger(payload.port)) state.portsByHost[selectedHostType()] = payload.port;
   state.port = rememberedPort(state.selectedId);
   if (typeof payload.adaptive === "boolean") state.adaptive = payload.adaptive;
+  if (payload.desktopStartup) state.desktopStartup = payload.desktopStartup;
   sendDesktopState();
 }
 
@@ -139,9 +203,10 @@ function setFeedback(message, tone = "idle") {
 function loadControlFrame(url, forceReload = false) {
   const themedUrl = new URL(url);
   themedUrl.searchParams.set("workbenchTheme", state.workbenchTheme);
+  themedUrl.searchParams.set("workbenchLocale", state.locale);
   const frameUrl = themedUrl.href;
   state.controlReady = false;
-  showPlaceholder("正在连接壁纸工作台", "配置、目标应用和应用操作都将在同一页完成。");
+  showPlaceholder("connectingWorkbench", () => t("connectingHelp"));
   if (forceReload && elements.controlFrame.src === frameUrl) {
     elements.controlFrame.src = "about:blank";
     window.setTimeout(() => { elements.controlFrame.src = frameUrl; }, 0);
@@ -156,7 +221,7 @@ async function ensureControlPanel({ forceReload = false } = {}) {
 
   state.controlLoadPromise = (async () => {
     const result = await api.openControlPanel({});
-    if (!result?.ok) throw new Error(result?.message || "壁纸工作台启动失败");
+    if (!result?.ok) throw new Error(result?.message || t("workbenchStartFailed"));
     const url = trustedControlUrl(result.url);
     const shouldReload = forceReload || state.controlUrl !== url;
     state.controlUrl = url;
@@ -168,7 +233,7 @@ async function ensureControlPanel({ forceReload = false } = {}) {
     return await state.controlLoadPromise;
   } catch (error) {
     state.controlReady = false;
-    showPlaceholder("壁纸工作台载入失败", error.message, "error");
+    showPlaceholder("workbenchLoadFailed", error.message, "error");
     throw error;
   } finally {
     state.controlLoadPromise = null;
@@ -178,17 +243,17 @@ async function ensureControlPanel({ forceReload = false } = {}) {
 async function waitForControlReady() {
   const deadline = Date.now() + CONTROL_READY_TIMEOUT_MS;
   while (!state.controlReady && Date.now() < deadline) await delay(50);
-  if (!state.controlReady) throw new Error("壁纸工作台尚未就绪，请稍后重试");
+  if (!state.controlReady) throw new Error(t("workbenchNotReady"));
 }
 
 async function flushControlSettings() {
-  if (!state.controlUrl) await ensureControlPanel();
+  if (!state.controlReady) await ensureControlPanel();
   await waitForControlReady();
   const requestId = `flush-${Date.now()}-${++state.requestSequence}`;
   const result = new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
       state.flushRequests.delete(requestId);
-      reject(new Error("等待壁纸设置保存超时"));
+      reject(new Error(t("flushTimeout")));
     }, CONTROL_FLUSH_TIMEOUT_MS);
     state.flushRequests.set(requestId, { resolve, reject, timer });
   });
@@ -220,26 +285,29 @@ function selectTarget(installationId, port) {
 async function applyCodex(payload = {}) {
   const selectedId = payload.installationId || state.selectedId;
   const adaptive = payload.adaptive !== false;
-  if (!selectedId) throw new Error("请选择目标应用");
+  if (!selectedId) throw new Error(t("chooseTarget"));
   const selectedPort = normalizePort(payload.port ?? rememberedPort(selectedId));
   const owner = state.activeInjectionTargets.find(({ installationId, port, reconcilePending }) =>
     reconcilePending !== true && port === selectedPort && installationId !== selectedId);
   if (owner) {
     const hostName = owner.hostType === "antigravity" ? "Antigravity" : "Codex";
-    throw new Error(`CDP 端口 ${selectedPort} 已被 ${hostName} 占用，请为当前安装选择不同的端口`);
+    throw new Error(t("portOccupied", { port: selectedPort, host: hostName }));
   }
   selectTarget(selectedId, selectedPort);
   state.adaptive = adaptive;
   const hostName = selectedHostType(selectedId) === "antigravity" ? "Antigravity" : "Codex";
 
-  setFeedback("正在保存壁纸设置…", "busy");
+  setFeedback(() => t("savingWallpaper"), "busy");
   await flushControlSettings();
-  setFeedback(`正在应用到 ${hostName}…`, "busy");
+  setFeedback(() => t("applyingToHost", { host: hostName }), "busy");
   const result = await api.applyCodex({ installationId: selectedId, port: selectedPort, adaptive });
   if (Array.isArray(result?.activeInjectionTargets)) state.activeInjectionTargets = result.activeInjectionTargets;
-  if (result?.canceled) setFeedback(result.message || `已取消，${hostName} 未被关闭`, "idle");
-  else if (result?.ok) setFeedback(result.message || `已应用到 ${hostName}`, "success");
-  else setFeedback(result?.message || "应用失败，详情已写入本地日志", "error");
+  const feedback = key => () => result?.messageKey
+    ? t(result.messageKey, result.messageParams)
+    : result?.message || t(key, { host: hostName });
+  if (result?.canceled) setFeedback(feedback("applyCanceled"), "idle");
+  else if (result?.ok) setFeedback(feedback("appliedToHost"), "success");
+  else setFeedback(feedback("applyFailed"), "error");
 
   return result;
 }
@@ -247,36 +315,36 @@ async function applyCodex(payload = {}) {
 async function restoreOfficialAppearance(payload = {}) {
   const installationId = payload.installationId || state.selectedId;
   const selectedPort = selectTarget(installationId, payload.port);
-  setFeedback("正在恢复官方外观…", "busy");
+  setFeedback(() => t("restoring"), "busy");
   const result = await api.restore({ installationId, port: selectedPort });
   if (Array.isArray(result?.activeInjectionTargets)) state.activeInjectionTargets = result.activeInjectionTargets;
-  if (result?.ok) setFeedback("已恢复官方外观", "success");
-  else setFeedback(result?.message || "恢复失败，详情已写入本地日志", "error");
+  if (result?.ok) setFeedback(() => t("restored"), "success");
+  else setFeedback(() => result?.message || t("restoreFailed"), "error");
   return result;
 }
 
 async function executeDesktopAction(action, payload = {}) {
-  if (state.busy) return { ok: false, message: "当前操作尚未完成，请稍候" };
+  if (state.busy) return { ok: false, message: t("desktopBusy") };
   state.busy = true;
   try {
     if (action !== "apply" && action !== "restore") sendDesktopState();
     if (action === "refresh-installations") {
       const result = await api.refreshInstallations();
       updateDesktopState(result);
-      setFeedback(`已发现 ${result.installations?.length || 0} 个可用目标`, "success");
+      setFeedback(() => t("detectedTargets", { count: result.installations?.length || 0 }), "success");
       return { ok: true, ...result };
     }
     if (action === "choose-executable") {
       const result = await api.chooseExecutable();
       updateDesktopState(result);
-      setFeedback("本地 EXE 列表已更新", "success");
+      setFeedback(() => t("exeListUpdated"), "success");
       return { ok: true, ...result };
     }
     if (action === "apply") return await applyCodex(payload);
     if (action === "restore") return await restoreOfficialAppearance(payload);
-    throw new Error(`不支持的桌面操作：${action}`);
+    throw new Error(t("unsupportedAction", { action }));
   } catch (error) {
-    setFeedback(error.message || "操作失败，详情已写入本地日志", "error");
+    setFeedback(() => error.message || t("operationFailed"), "error");
     return { ok: false, message: error.message || String(error) };
   } finally {
     state.busy = false;
@@ -292,6 +360,10 @@ async function handleDesktopRequest(message) {
       result = { ok: true };
     } else if (message.action === "open-update-url") {
       result = await api.openUpdateUrl(message.payload?.version);
+    } else if (message.action === "set-startup-settings") {
+      state.desktopStartup = await api.setStartupSettings(message.payload);
+      sendDesktopState();
+      result = { ok: true };
     } else {
       result = await executeDesktopAction(message.action, message.payload);
     }
@@ -310,6 +382,10 @@ window.addEventListener("message", (event) => {
     if (message.theme !== "light" && message.theme !== "dark") return;
     applyWorkbenchTheme(message.theme);
     // A UI preference must not redraw/reset unsaved Codex target or port controls.
+    return;
+  }
+  if (message.type === "workbench-locale" && state.controlUrl) {
+    void saveWorkbenchLocale(message.locale);
     return;
   }
 
@@ -342,14 +418,14 @@ window.addEventListener("message", (event) => {
   window.clearTimeout(pending.timer);
   state.flushRequests.delete(message.requestId);
   if (message.ok) pending.resolve(message);
-  else pending.reject(new Error(message.message || "壁纸设置保存失败"));
+  else pending.reject(new Error(message.message || t("flushFailed")));
 });
 
 api.onTrayAction((action) => {
   if (action === "control-disconnected") {
     state.controlReady = false;
     state.activeInjectionTargets = [];
-    showPlaceholder("壁纸工作台连接已断开", "正在尝试重新连接…", "disconnected");
+    showPlaceholder("workbenchDisconnected", () => t("reconnecting"), "disconnected");
     void ensureControlPanel({ forceReload: true }).catch(() => {});
     return;
   }
@@ -367,10 +443,12 @@ window.addEventListener("unhandledrejection", (event) => {
 
 async function initialize() {
   try {
-    updateDesktopState(await api.getState());
+    const initialState = await api.getState();
+    acceptDesktopLocale(initialState);
+    updateDesktopState(initialState);
     await ensureControlPanel();
   } catch (error) {
-    showPlaceholder("壁纸工作台启动失败", error.message, "error");
+    showPlaceholder("workbenchStartFailed", error.message, "error");
   }
 }
 

@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -11,11 +12,12 @@ import {
   Tray,
   utilityProcess,
 } from "electron";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   invokeBridgeAction,
+  invokeDesktopPlayback,
   resolveBridgeRoot,
   resolveBridgeUtilityPath,
   startBridgePreview,
@@ -26,7 +28,7 @@ import {
   waitForCodexTarget,
 } from "./cdp-client.mjs";
 import { closeCodexProcesses, launchCodex } from "./codex-launcher.mjs";
-import { listCodexProcesses } from "./codex-processes.mjs";
+import { hasAnyCodexDebugPort, listCodexProcesses } from "./codex-processes.mjs";
 import { runCodexTakeoverFlow } from "./codex-takeover-flow.mjs";
 import { startCodexProcessMonitor } from "./codex-process-monitor.mjs";
 import { createCodexTakeoverWatcher } from "./codex-takeover.mjs";
@@ -34,6 +36,9 @@ import { detectInstallations, inspectExecutableIdentity, selectInstallationId, v
 import { runLaunchAndInjectFlow } from "./launch-flow.mjs";
 import { dailyLogFilename, formatLogEntry, sanitizeLogText } from "./local-logging.mjs";
 import { createTrayController, TRAY_ICON_DATA_URL } from "./tray-controller.mjs";
+import { desktopText, installationLabelFor, isDesktopLocale, resolveDesktopLocale } from "./desktop-i18n.mjs";
+import { readDesktopSettings, writeDesktopSettings } from "./desktop-settings-file.mjs";
+import { createNextWallpaperShortcut, NEXT_WALLPAPER_SHORTCUTS, normalizeDesktopStartupSettings } from "./desktop-startup-settings.mjs";
 import { desktopWindowChromeOptions, setWindowChromeTheme } from "./window-chrome.mjs";
 import { prepareAcceptanceContext } from "./acceptance-context.mjs";
 import { verifyCdpEndpointOwner } from "./cdp-owner.mjs";
@@ -51,10 +56,21 @@ const rendererUrl = DESKTOP_RENDERER_URL;
 registerDesktopRendererScheme(protocol);
 const acceptanceContext = await prepareAcceptanceContext({ appPath: app.getAppPath(), isPackaged: app.isPackaged });
 const backgroundChecksEnabled = !acceptanceContext && process.env.NODE_ENV !== "test" && !process.env.NODE_TEST_CONTEXT;
+const autostart = process.argv?.includes("--autostart") === true;
+const loginItemsEnabled = backgroundChecksEnabled && app.isPackaged && process.platform === "win32";
+const nextWallpaperShortcut = createNextWallpaperShortcut(backgroundChecksEnabled ? globalShortcut : null,
+  () => void runTrayPlayback({ action: "next" }));
 if (acceptanceContext) app.setPath("userData", acceptanceContext.userData);
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 let mainWindow = null;
 let trayController = null;
+let desktopReady = false;
+let windowRequested = false;
+let trayPlaybackUrl = null;
+let trayPlaybackTimer = null;
+let trayPlaybackRequest = 0;
+let trayPlaybackBusy = false;
+let hotkeyStatus = "idle";
 let isQuitting = false;
 let shutdownRequested = false;
 let shutdownComplete = false;
@@ -69,40 +85,65 @@ let settings = {
   port: defaultCdpPort("codex"),
   portsByHost: defaultPortsByHost(),
   adaptive: true,
+  locale: null,
   preservedLaunchArgs: {},
+  ...normalizeDesktopStartupSettings(),
   ...normalizeUpdateSettings(),
 };
 let updateTimer = null;
 let updateCheck = null;
 let activeOperation = null;
 let settingsPath = null;
+let settingsLoadError = null;
 let settingsWriteQueue = Promise.resolve();
+let localeWriteQueue = Promise.resolve();
+let startupWriteQueue = Promise.resolve();
 let logsRoot = null;
 let bridgeRoot = null;
 let logWriteQueue = Promise.resolve();
 let nativeEngineHost = null;
+let nativeEngineClosing = false;
 // Keep executable descriptors for the resident bridge. Every attachment still verifies ownership.
 const verifiedEndpointInstallations = new Map();
 const pendingOwnerChecks = new Map();
 const takeovers = new Map();
+const loginReattachments = new Map();
+const loginReattachIntervalMs = 3_000;
+const loginReattachWindowMs = 90_000;
 let controlSessionPort = null;
+let previewRecoveryPending = false;
 const preservedLaunchArgs = new Map();
 const previewSession = createPreviewSession({
-  start: (port, { onChild }) => startBridgePreview({
-    executablePath: process.execPath,
-    bridgeRoot,
-    port,
-    onLog: log,
-    processFactory: forkBridgeUtility,
-    onChild,
-  }),
+  start: async (port, { onChild }) => {
+    if (nativeEngineClosing) await closeNativeEngineHost();
+    assertNotQuitting();
+    if (previewRecoveryPending) verifiedEndpointInstallations.clear();
+    return startBridgePreview({
+      executablePath: process.execPath,
+      bridgeRoot,
+      port,
+      onLog: log,
+      processFactory: forkBridgeUtility,
+      onChild,
+    });
+  },
   stop: stopPreviewProcess,
   validateUrl: assertTrustedControlUrl,
   onDisconnected: () => {
     verifiedEndpointInstallations.clear();
+    trayPlaybackUrl = null;
+    trayController?.setPlayback(null);
     if (!isQuitting) mainWindow?.webContents.send("cwb:tray-action", "control-disconnected");
   },
 });
+
+async function closeNativeEngineHost() {
+  if (!nativeEngineHost) return;
+  nativeEngineClosing = true;
+  await nativeEngineHost.close();
+  nativeEngineHost = null;
+  nativeEngineClosing = false;
+}
 
 function forkBridgeUtility(modulePath, args, { cwd }) {
   const utilityPath = resolveBridgeUtilityPath({
@@ -189,16 +230,22 @@ function sanitizeSavedLaunchArgs(raw) {
   return result;
 }
 
-async function rememberPreservedLaunchArgs(installationId, extraArgs) {
-  if (!installationId || !Array.isArray(extraArgs) || extraArgs.length === 0) return;
-  preservedLaunchArgs.set(installationId, extraArgs);
-  const currentSaved = settings.preservedLaunchArgs?.[installationId];
-  if (JSON.stringify(currentSaved) !== JSON.stringify(extraArgs)) {
-    settings.preservedLaunchArgs = {
-      ...(settings.preservedLaunchArgs || {}),
-      [installationId]: extraArgs,
-    };
-    await saveSettings().catch(() => {});
+async function rememberPreservedLaunchArgs(installationId, processes) {
+  const ordinary = processes.map(({ commandLine }) => commandLine)
+    .filter((line) => line?.trim() && !hasAnyCodexDebugPort(line));
+  if (!ordinary.length) return;
+  const extraArgs = extractPreservedLaunchArgs(ordinary);
+  const currentSaved = Object.hasOwn(settings.preservedLaunchArgs, installationId)
+    ? settings.preservedLaunchArgs[installationId] : undefined;
+  if (extraArgs.length) {
+    preservedLaunchArgs.set(installationId, extraArgs);
+    settings.preservedLaunchArgs = { ...settings.preservedLaunchArgs, [installationId]: extraArgs };
+  } else {
+    preservedLaunchArgs.delete(installationId);
+    delete settings.preservedLaunchArgs[installationId];
+  }
+  if (JSON.stringify(currentSaved) !== JSON.stringify(extraArgs.length ? extraArgs : undefined)) {
+    await saveSettings().catch((error) => log({ stream: "stderr", text: t("settingsWriteFailed", { error: error.message }) }));
   }
 }
 
@@ -211,7 +258,10 @@ function getPreservedLaunchArgs(installationId) {
 
 async function loadSettings() {
   try {
-    const parsed = JSON.parse(await readFile(settingsPath, "utf8"));
+    const parsed = await readDesktopSettings(settingsPath, (backup) => {
+      log({ stream: "stderr", text: t("settingsCorruptBackup", { backup }) });
+    });
+    if (!parsed) return;
     const portsByHost = defaultPortsByHost();
     for (const hostType of HOST_TYPES) {
       try { portsByHost[hostType] = validateCdpPort(parsed.portsByHost?.[hostType]); } catch {}
@@ -229,34 +279,106 @@ async function loadSettings() {
       port: migratedLegacyPort ?? portsByHost.codex,
       portsByHost,
       adaptive: parsed.adaptive !== false,
+      locale: isDesktopLocale(parsed.locale) ? parsed.locale : null,
       preservedLaunchArgs: savedArgs,
+      ...normalizeDesktopStartupSettings(parsed),
       ...normalizeUpdateSettings(parsed),
     };
-  } catch {
-    preservedLaunchArgs.clear();
-    settings = {
-      manualExecutables: [],
-      selectedId: null,
-      port: defaultCdpPort("codex"),
-      portsByHost: defaultPortsByHost(),
-      adaptive: true,
-      preservedLaunchArgs: {},
-      ...normalizeUpdateSettings(),
-    };
+  } catch (error) {
+    settingsLoadError = error;
+    log({ stream: "stderr", text: t("settingsReadFailed", { error: error.message }) });
   }
 }
 
 function saveSettings() {
   const contents = JSON.stringify(settings, null, 2);
   const write = settingsWriteQueue.then(async () => {
-    await mkdir(path.dirname(settingsPath), { recursive: true });
-    await writeFile(settingsPath, contents, "utf8");
+    if (settingsLoadError) throw settingsLoadError;
+    await writeDesktopSettings(settingsPath, contents);
   });
   settingsWriteQueue = write.catch(() => {});
   return write;
 }
 
 const desktopUpdateState = () => getUpdateState(settings, app.getVersion());
+const currentLocale = () => resolveDesktopLocale(settings.locale, app.getLocale?.());
+const t = (key, params) => desktopText(currentLocale(), key, params);
+const localeState = () => ({ locale: settings.locale, resolvedLocale: currentLocale() });
+const startupState = () => ({ launchAtLogin: settings.launchAtLogin, shortcuts: { ...settings.shortcuts }, hotkeyStatus });
+
+function syncLoginItem() {
+  if (loginItemsEnabled) {
+    app.setLoginItemSettings({ openAtLogin: Boolean(settings.launchAtLogin), path: process.execPath, args: ["--autostart"] });
+  }
+}
+
+function setStartupSettings({ launchAtLogin, nextWallpaper } = {}) {
+  if ((launchAtLogin !== undefined && typeof launchAtLogin !== "boolean")
+    || (nextWallpaper !== undefined && !NEXT_WALLPAPER_SHORTCUTS.includes(nextWallpaper))) {
+    throw new Error(t("desktopStartupInvalid"));
+  }
+  const write = startupWriteQueue.then(async () => {
+    assertNotQuitting();
+    const previous = startupState();
+    settings.launchAtLogin = launchAtLogin ?? previous.launchAtLogin;
+    settings.shortcuts.nextWallpaper = nextWallpaper ?? previous.shortcuts.nextWallpaper;
+    try {
+      await saveSettings();
+    } catch {
+      settings.launchAtLogin = previous.launchAtLogin;
+      settings.shortcuts = previous.shortcuts;
+      throw new Error(t("desktopStartupSaveFailed"));
+    }
+    if (launchAtLogin !== undefined) {
+      try { syncLoginItem(); }
+      catch (error) {
+        log({ stream: "stderr", text: error.message });
+        settings.launchAtLogin = previous.launchAtLogin;
+        await saveSettings();
+        throw new Error(t("desktopStartupSaveFailed"));
+      }
+      if (launchAtLogin === false) await cancelLoginReattach();
+    }
+    if (nextWallpaper !== undefined && !shutdownRequested) hotkeyStatus = nextWallpaperShortcut.sync(nextWallpaper);
+    return startupState();
+  });
+  startupWriteQueue = write.catch(() => {});
+  return write;
+}
+
+async function rememberReattachIntent(installation, attachment) {
+  const hostType = installationHostType(installation);
+  if (!attachment) await cancelLoginReattach(hostType);
+  const previous = settings.reattachByHost[hostType];
+  if (attachment) settings.reattachByHost[hostType] = { enabled: true, installationId: installation.id, ...attachment };
+  else if (previous) delete settings.reattachByHost[hostType];
+  else return;
+  try { await saveSettings(); }
+  catch (error) {
+    if (previous) settings.reattachByHost[hostType] = previous;
+    else delete settings.reattachByHost[hostType];
+    throw error;
+  }
+}
+
+function setDesktopLocale(locale) {
+  if (locale !== null && !isDesktopLocale(locale)) throw new Error(t("invalidLocale"));
+  const update = localeWriteQueue.then(async () => {
+    const previous = settings.locale;
+    if (locale === previous) return localeState();
+    settings.locale = locale;
+    try {
+      await saveSettings();
+    } catch {
+      settings.locale = previous;
+      throw new Error(t("localeSaveFailed"));
+    }
+    if (!isQuitting) trayController?.setLocale(currentLocale());
+    return localeState();
+  });
+  localeWriteQueue = update.catch(() => {});
+  return update;
+}
 
 function publishUpdateState() {
   const state = desktopUpdateState();
@@ -295,7 +417,9 @@ async function currentState({ forceRefresh = false } = {}) {
   selectedHostType = installationHostType(installations.find(({ id }) => id === settings.selectedId));
   settings.port = settings.portsByHost[selectedHostType];
   return {
-    installations,
+    installations: installations.map(installation => ({
+      ...installation, englishLabel: installationLabelFor("en-US", installation.label),
+    })),
     selectedId: settings.selectedId,
     hasStoreInstall: installations.some(({ kind }) => kind === "store"),
     activeOperation,
@@ -304,6 +428,8 @@ async function currentState({ forceRefresh = false } = {}) {
     portsByHost: { ...settings.portsByHost },
     defaultPortsByHost: defaultPortsByHost(),
     adaptive: settings.adaptive,
+    desktopStartup: startupState(),
+    ...localeState(),
   };
 }
 
@@ -351,7 +477,7 @@ async function runOperation(name, task) {
 async function resolveInstallation(installationId, snapshot = null) {
   const state = snapshot ?? await currentState();
   const installation = state.installations.find(({ id }) => id === installationId);
-  if (!installation) throw new Error("请选择有效的目标应用");
+  if (!installation) throw new Error(t("chooseValidTarget"));
   return installation;
 }
 
@@ -444,10 +570,10 @@ async function confirmCloseRunningCodex(installation) {
   const processCount = installation.processIds?.length || 0;
   const result = await dialog.showMessageBox(mainWindow, {
     type: "warning",
-    title: `${hostName} 正在运行`,
-    message: `${installation.label}正在运行，是否关闭并继续？`,
-    detail: `将只关闭下面路径对应的 ${hostName} 进程，然后以调试模式重新启动并自动完成快速流式注入。请先保存尚未发送的输入。\n\n${installation.path}\n\n已发现进程：${processCount} 个`,
-    buttons: ["关闭并继续", "取消"],
+    title: t("restartTitle", { host: hostName }),
+    message: t("restartMessage", { label: installationLabelFor(currentLocale(), installation.label) }),
+    detail: t("restartDetail", { host: hostName, path: installation.path, count: processCount }),
+    buttons: [t("restartContinue"), t("cancel")],
     defaultId: 1,
     cancelId: 1,
     noLink: true,
@@ -461,13 +587,14 @@ async function confirmLaunchSeparateCodex(installation, runningInstallations) {
     showMainWindow();
   }
   const hostName = hostDisplayName(installationHostType(installation));
-  const runningDetails = runningInstallations.map(({ label, path: executablePath }) => `${label}\n${executablePath}`).join("\n\n");
+  const locale = currentLocale();
+  const runningDetails = runningInstallations.map(({ label, path: executablePath }) => `${installationLabelFor(locale, label)}\n${executablePath}`).join("\n\n");
   const result = await dialog.showMessageBox(mainWindow, {
     type: "warning",
-    title: `将启动另一版本的 ${hostName}`,
-    message: `所选 ${hostName} 与正在运行的版本不同，是否另开窗口？`,
-    detail: `正在运行（不会关闭）：\n${runningDetails}\n\n即将启动：\n${installation.label}\n${installation.path}\n\n继续会使用独立调试配置打开新窗口，壁纸将应用到新窗口，不会应用到原有窗口。若要给原有版本应用壁纸，请取消并在工作台顶部选择对应版本。`,
-    buttons: ["另开所选版本", "取消"],
+    title: t("launchSeparateTitle", { host: hostName }),
+    message: t("launchSeparateMessage", { host: hostName }),
+    detail: t("launchSeparateDetail", { running: runningDetails, label: installationLabelFor(locale, installation.label), path: installation.path }),
+    buttons: [t("launchSeparateContinue"), t("cancel")],
     defaultId: 1,
     cancelId: 1,
     noLink: true,
@@ -501,13 +628,6 @@ function createMainWindow() {
   window.webContents.on("will-navigate", (event, url) => {
     if (url !== rendererUrl) event.preventDefault();
   });
-  window.once("ready-to-show", () => {
-    window.show();
-    if (backgroundChecksEnabled) updateTimer = setTimeout(() => {
-      updateTimer = null;
-      void checkDesktopUpdates().catch(() => {});
-    }, 4000);
-  });
   window.loadURL(rendererUrl);
   const hideToTray = (event) => {
     if (isQuitting) return;
@@ -527,6 +647,7 @@ function createMainWindow() {
 }
 
 function showMainWindow() {
+  if (!desktopReady) { windowRequested = true; return; }
   if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
@@ -535,6 +656,7 @@ function showMainWindow() {
 
 function sendTrayAction(action) {
   showMainWindow();
+  if (!mainWindow) return;
   const send = () => mainWindow?.webContents.send("cwb:tray-action", action);
   if (mainWindow.webContents.isLoadingMainFrame()) {
     mainWindow.webContents.once("did-finish-load", send);
@@ -544,7 +666,7 @@ function sendTrayAction(action) {
 }
 
 function assertNotQuitting() {
-  if (shutdownRequested) throw new Error("正在退出，不能启动新的壁纸操作");
+  if (shutdownRequested) throw new Error(t("quitting"));
 }
 
 async function verifySelectedOwner(installation, port, { restoring = false } = {}) {
@@ -676,7 +798,51 @@ function assertTrustedControlUrl(rawUrl) {
 async function ensureControlPanel(port) {
   assertNotQuitting();
   controlSessionPort ??= validateCdpPort(port);
-  return previewSession.ensure(controlSessionPort);
+  const control = await previewSession.ensure(controlSessionPort);
+  previewRecoveryPending = false;
+  if (trayPlaybackUrl !== control.url) {
+    trayPlaybackUrl = control.url;
+    trayController?.setPlayback(null);
+    void refreshTrayPlayback();
+  }
+  return control;
+}
+
+async function refreshTrayPlayback() {
+  const url = trayPlaybackUrl;
+  if (!url || shutdownRequested) return;
+  const request = ++trayPlaybackRequest;
+  const playback = await invokeDesktopPlayback(url).catch(() => null);
+  if (request === trayPlaybackRequest && trayPlaybackUrl === url && !shutdownRequested) trayController?.setPlayback(playback);
+}
+
+const playbackErrors = {
+  tray_next_paused: "trayNextPaused",
+  tray_next_busy: "trayNextBusy",
+  tray_next_unavailable: "trayNextUnavailable",
+  tray_favorite_unavailable: "trayFavoriteUnavailable",
+};
+
+async function runTrayPlayback(command) {
+  if (trayPlaybackBusy || shutdownRequested) return;
+  trayPlaybackBusy = true;
+  try {
+    const { url } = await ensureControlPanel(settings.port);
+    await invokeDesktopPlayback(url, command);
+  } catch (error) {
+    if (!shutdownRequested) trayController?.showPlaybackNotice(playbackErrors[error.playbackCode] || "trayPlaybackUnavailable");
+  } finally {
+    trayPlaybackBusy = false;
+    if (!shutdownRequested) await refreshTrayPlayback();
+  }
+}
+
+function scheduleTrayRefresh() {
+  trayPlaybackTimer = setTimeout(async () => {
+    await refreshTrayPlayback();
+    if (!shutdownRequested) scheduleTrayRefresh();
+  }, 2000);
+  trayPlaybackTimer.unref?.();
 }
 
 function createApplicationTray() {
@@ -684,10 +850,14 @@ function createApplicationTray() {
     TrayCtor: Tray,
     MenuApi: Menu,
     nativeImageApi: nativeImage,
+    locale: currentLocale(),
     actions: {
       showWindow: showMainWindow,
       apply: () => sendTrayAction("apply"),
       restore: () => sendTrayAction("restore"),
+      setPlaying: (playing) => runTrayPlayback({ action: "playing", playing }),
+      nextWallpaper: () => runTrayPlayback({ action: "next" }),
+      favorite: (id) => runTrayPlayback({ action: "favorite", id }),
       openLogs: async () => {
         await mkdir(logsRoot, { recursive: true });
         const error = await shell.openPath(logsRoot);
@@ -728,7 +898,7 @@ async function drainTakeoverForTarget(installationId, port) {
   await cancelCodexTakeover(running.hostType);
 }
 
-function startCodexTakeover({ installation, port, adaptive, baselineProcessIds = [] }) {
+function startCodexTakeover({ installation, port, adaptive, baselineProcessIds = [], silentBoot = false }) {
   if (acceptanceContext || shutdownRequested || !installation?.path) return;
   const hostType = installationHostType(installation);
   const hostName = hostDisplayName(hostType);
@@ -754,13 +924,11 @@ function startCodexTakeover({ installation, port, adaptive, baselineProcessIds =
     context.watcher = createCodexTakeoverWatcher({
       port: context.port, intervalMs: 5_000,
       isEnabled: isCurrent,
-      isBusy: () => Boolean(activeOperation),
+      isBusy: () => Boolean(activeOperation) || (silentBoot && !mainWindow?.isVisible()),
       ignoredProcessIds: baselineProcessIds,
       listProcesses: async () => context.snapshot,
       onTakeover: ({ ordinary }) => {
         if (!isCurrent() || activeOperation) return;
-        const extraArgs = extractPreservedLaunchArgs(ordinary.map((entry) => entry.commandLine));
-        if (extraArgs.length) void rememberPreservedLaunchArgs(context.installation.id, extraArgs);
         const task = runOperation(`自动接管 ${hostName}`, async () => {
           const result = await runCodexTakeoverFlow({
             installation: context.installation, port: context.port, adaptive: context.adaptive,
@@ -768,9 +936,13 @@ function startCodexTakeover({ installation, port, adaptive, baselineProcessIds =
             listProcesses: (selected) => listCodexProcesses({ executablePath: selected.path, port: context.port }),
             isEndpointReady: isCdpEndpointReady,
             confirmClose: confirmCloseRunningCodex,
-            closeCodex: (selected, expectedProcesses) => closeCodexProcesses({
-              installation: selected, expectedProcesses, signal: context.controller.signal, onLog: log,
-            }),
+            closeCodex: async (selected, expectedProcesses) => {
+              await rememberPreservedLaunchArgs(selected.id, expectedProcesses);
+              context.controller.signal.throwIfAborted();
+              return closeCodexProcesses({
+                installation: selected, expectedProcesses, signal: context.controller.signal, onLog: log,
+              });
+            },
             launchCodex: (options) => launchCodex({
               ...options,
               profileRoot: path.join(app.getPath("userData"), "codex-profiles"),
@@ -781,6 +953,7 @@ function startCodexTakeover({ installation, port, adaptive, baselineProcessIds =
             verifyOwner: verifySelectedOwner,
             injectOnce: (options) => injectOnceAtPort({ ...options, installation: context.installation }),
           });
+          if (result.restored) await cancelLoginReattach(context.hostType);
           if (result.canceled || result.skipped) stopCodexTakeover(context);
           return result;
         }).then((operation) => {
@@ -801,6 +974,88 @@ function startCodexTakeover({ installation, port, adaptive, baselineProcessIds =
   } catch (error) { failClosed(error); }
 }
 
+function stopLoginReattach(context) {
+  context.controller.abort();
+  clearTimeout(context.timer);
+  loginReattachments.delete(context.hostType);
+}
+
+async function cancelLoginReattach(hostType) {
+  const contexts = hostType === undefined ? [...loginReattachments.values()] : [loginReattachments.get(hostType)].filter(Boolean);
+  for (const context of contexts) stopLoginReattach(context);
+  // Once an injection has been sent, let it settle before a manual operation or shutdown.
+  await Promise.all(contexts.map(({ injection }) => injection));
+}
+
+async function cancelLoginReattachForTarget(installationId) {
+  if (!loginReattachments.size) return;
+  const state = await currentState();
+  const installation = state.installations.find(({ id }) => id === (installationId || state.selectedId));
+  if (installation) await cancelLoginReattach(installationHostType(installation));
+}
+
+async function pollLoginReattach(context, installation) {
+  const { hostType, intent, deadline, controller: { signal } } = context;
+  const { port, adaptive } = intent;
+  const isCurrent = () => !signal.aborted && !shutdownRequested
+    && settings.reattachByHost[hostType] === intent && intent.enabled && performance.now() < deadline;
+  let attached = false;
+  try {
+    if (!isCurrent() || activeOperation || !await isCdpEndpointReady(port)) return;
+    if (!isCurrent() || activeOperation) return;
+    await verifySelectedOwner(installation, port);
+    if (!isCurrent() || activeOperation) return;
+    context.injection = runOperation(`自动恢复 ${hostDisplayName(hostType)}`, async () => {
+      await reconcileEndpointRegistrations();
+      assertPortAvailable(installation, port);
+      if (!isCurrent()) return;
+      await injectOnceAtPort({ installation, port, adaptive, signal });
+      attached = true;
+    });
+    await context.injection;
+  } catch (error) {
+    if (isCurrent()) log({ stream: "stderr", text: `[自动恢复 ${hostDisplayName(hostType)}] ${error.message}\n` });
+  } finally {
+    context.injection = null;
+    if (!signal.aborted) {
+      if (attached || !isCurrent()) stopLoginReattach(context);
+      else {
+        context.timer = setTimeout(() => pollLoginReattach(context, installation),
+          Math.min(loginReattachIntervalMs, deadline - performance.now()));
+        context.timer.unref?.();
+      }
+    }
+  }
+}
+
+async function reattachAtLogin() {
+  const deadline = performance.now() + loginReattachWindowMs;
+  const contexts = [];
+  for (const [hostType, intent] of Object.entries(settings.reattachByHost)) {
+    if (!intent.enabled) continue;
+    const context = { hostType, intent, deadline, controller: new AbortController(), timer: null, injection: null };
+    loginReattachments.set(hostType, context);
+    contexts.push(context);
+  }
+  if (!contexts.length) return;
+  let snapshot;
+  try { snapshot = await currentState({ forceRefresh: true }); }
+  catch (error) {
+    await cancelLoginReattach();
+    throw error;
+  }
+  for (const context of contexts) {
+    if (context.controller.signal.aborted) continue;
+    const { hostType, intent } = context;
+    const installation = snapshot.installations.find((entry) => entry.id === intent.installationId
+      && installationHostType(entry) === hostType);
+    if (!installation) { stopLoginReattach(context); continue; }
+    const { port, adaptive } = intent;
+    startCodexTakeover({ installation, port, adaptive, baselineProcessIds: installation.processIds || [], silentBoot: true });
+    await pollLoginReattach(context, installation);
+  }
+}
+
 function registerIpcHandlers() {
   registerHandler("cwb:get-update-state", desktopUpdateState);
   registerHandler("cwb:check-updates", checkDesktopUpdates);
@@ -819,6 +1074,8 @@ function registerIpcHandlers() {
     return { ok: true };
   });
   registerHandler("cwb:get-state", () => currentState());
+  registerHandler("cwb:set-locale", setDesktopLocale);
+  registerHandler("cwb:set-startup-settings", setStartupSettings);
   registerHandler("cwb:set-workbench-theme", (theme) => setWindowChromeTheme(mainWindow, theme, process.platform));
   registerHandler("cwb:refresh-installations", async () => {
     const state = await currentState({ forceRefresh: true });
@@ -827,23 +1084,23 @@ function registerIpcHandlers() {
   });
   registerHandler("cwb:choose-executable", async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
-      title: "选择 Codex 或 Antigravity 可执行文件",
+      title: t("chooseExe"),
       properties: ["openFile"],
-      filters: [{ name: "Windows 可执行文件", extensions: ["exe"] }],
+      filters: [{ name: t("windowsExecutables"), extensions: ["exe"] }],
     });
     if (result.canceled || !result.filePaths[0]) return currentState();
     assertNotQuitting();
-    if (activeOperation) throw new Error("壁纸操作进行中，请稍后切换目标");
+    if (activeOperation) throw new Error(t("targetBusy"));
     const executablePath = await validateExecutable(result.filePaths[0]);
     if (typeof inspectExecutableIdentity === "function") {
       const identity = await inspectExecutableIdentity(executablePath).catch(() => null);
       if (identity && !identity.looksLikeCodex && !identity.looksLikeAntigravity) {
         const confirm = await dialog.showMessageBox(mainWindow, {
           type: "warning",
-          title: "确认所选可执行文件",
-          message: "所选程序未检测到 Codex / Antigravity 身份标识，是否仍要将其作为目标？",
-          detail: `${executablePath}\n\n应用壁纸时若该程序正在运行，本程序会尝试关闭并重启该路径对应的所有进程。若不确定它是 Codex 或 Antigravity 桌面版，建议取消。`,
-          buttons: ["仍要添加", "取消"],
+          title: t("confirmExeTitle"),
+          message: t("confirmExeMessage"),
+          detail: t("confirmExeDetail", { path: executablePath }),
+          buttons: [t("addAnyway"), t("cancel")],
           defaultId: 1,
           cancelId: 1,
           noLink: true,
@@ -862,6 +1119,7 @@ function registerIpcHandlers() {
     return updatedState;
   });
   registerHandler("cwb:apply-codex", async ({ installationId, port, adaptive = true } = {}) => {
+    await cancelLoginReattachForTarget(installationId);
     await drainTakeoverForTarget(installationId, port);
     const result = await runOperation("应用壁纸", async () => {
     const operationStartedAt = performance.now();
@@ -878,6 +1136,7 @@ function registerIpcHandlers() {
       await reconcileEndpointRegistrations();
       assertPortAvailable(installation, normalizedPort);
       assertAcceptanceTarget(installation, normalizedPort);
+      if (previewRecoveryPending) await ensureControlPanel(normalizedPort);
       await cancelCodexTakeover(hostType);
       await rememberOperationSettings({ installation, port: normalizedPort, adaptive });
       // Reuse the process snapshot taken before applying. Every process that
@@ -906,9 +1165,9 @@ function registerIpcHandlers() {
           if (acceptanceContext) throw new Error("独立验收不得关闭 Codex");
           try {
             const processes = await listCodexProcesses({ executablePath: selected.path, port: normalizedPort });
-            const extraArgs = extractPreservedLaunchArgs(processes.map((entry) => entry.commandLine));
-            if (extraArgs.length) await rememberPreservedLaunchArgs(selected.id, extraArgs);
+            await rememberPreservedLaunchArgs(selected.id, processes);
           } catch {}
+          assertNotQuitting();
           return closeCodexProcesses({ installation: selected, onLog: log });
         },
         launchCodex: ({ installation: selected, port: selectedPort }) => {
@@ -926,13 +1185,18 @@ function registerIpcHandlers() {
         waitForTarget: (selectedPort) => waitForCodexTarget(selectedPort, { hostType }),
         injectOnce: (options) => injectOnceAtPort({ ...options, installation }),
       });
-      if (flow.canceled) return flow;
+      if (flow.canceled) {
+        const messageKey = installation.isRunning ? "runningApplyCanceled" : "separateApplyCanceled";
+        return { ...flow, messageKey, messageParams: { host: hostName }, message: t(messageKey, { host: hostName }) };
+      }
+      await rememberReattachIntent(installation, { port: normalizedPort, adaptive: Boolean(adaptive) });
       completed = true;
       try {
         startCodexTakeover({ installation, port: normalizedPort, adaptive: Boolean(adaptive), baselineProcessIds });
       } catch (error) {
         log({ stream: "stderr", text: `[自动接管] 启用失败：${error.message}\n` });
       }
+      const messageKey = flow.launch ? "launchedAndApplied" : "reapplied";
       return {
         result: flow.launch,
         compatibility: flow.injection.compatibility,
@@ -940,9 +1204,9 @@ function registerIpcHandlers() {
         activeHosts: flow.injection.injection.activeHosts,
         injectorActive: flow.injection.injection.injectorActive,
         closedCount: flow.closed?.closedCount || 0,
-        message: flow.launch
-          ? `${hostName} 已启动并应用壁纸；媒体服务将在托盘中保持运行`
-          : `壁纸已重新应用到正在调试的 ${hostName}`,
+        messageKey,
+        messageParams: { host: hostName },
+        message: t(messageKey, { host: hostName }),
       };
     } catch (error) {
       try {
@@ -963,6 +1227,7 @@ function registerIpcHandlers() {
     return { ...result, activeInjectionTargets: activeInjectionTargets() };
   });
   registerHandler("cwb:restore", async ({ installationId, port } = {}) => {
+    await cancelLoginReattachForTarget(installationId);
     const resolveTarget = async () => {
       const snapshot = await currentState();
       const installation = await resolveInstallation(installationId || snapshot.selectedId, snapshot);
@@ -981,8 +1246,9 @@ function registerIpcHandlers() {
     const operation = await runOperation("恢复官方外观", async () => {
       const { installation, hostType, normalizedPort } = target ?? await resolveTarget();
       assertRestoreTarget(installation, normalizedPort);
-      await verifySelectedOwner(installation, normalizedPort);
       await cancelCodexTakeover(hostType);
+      await rememberReattachIntent(installation, null);
+      await verifySelectedOwner(installation, normalizedPort);
       await rememberOperationSettings({ installation, port: normalizedPort });
       assertNotQuitting();
       const control = await ensureControlPanel(normalizedPort);
@@ -1018,6 +1284,7 @@ if (!hasSingleInstanceLock || quitRunningInstanceRequested) {
       app.quit();
       return;
     }
+    if (argv?.includes("--autostart")) return;
     showMainWindow();
   });
   app.whenReady().then(async () => {
@@ -1033,26 +1300,56 @@ if (!hasSingleInstanceLock || quitRunningInstanceRequested) {
       resourcesPath: process.resourcesPath,
     });
     await loadSettings();
+    if (!settingsLoadError) {
+      try { syncLoginItem(); }
+      catch (error) { log({ stream: "stderr", text: error.message }); }
+    }
+    hotkeyStatus = nextWallpaperShortcut.sync(settings.shortcuts.nextWallpaper);
     registerIpcHandlers();
-    mainWindow = createMainWindow();
+    desktopReady = true;
+    if (windowRequested) showMainWindow();
+    else if (!autostart) {
+      mainWindow = createMainWindow();
+      const window = mainWindow;
+      window.once("ready-to-show", () => window.show());
+    }
     createApplicationTray();
+    scheduleTrayRefresh();
+    if (backgroundChecksEnabled) {
+      updateTimer = setTimeout(() => {
+        updateTimer = null;
+        void checkDesktopUpdates().catch(() => {});
+      }, 4000);
+      updateTimer.unref?.();
+    }
     app.on("activate", () => {
       showMainWindow();
     });
+    if (autostart) {
+      try {
+        await ensureControlPanel(settings.port);
+        if (!acceptanceContext) await reattachAtLogin();
+      } catch (error) {
+        log({ stream: "stderr", text: error.message });
+      }
+    }
   });
 }
 
 app.on("before-quit", (event) => {
   isQuitting = true;
   clearTimeout(updateTimer);
+  clearTimeout(trayPlaybackTimer);
   updateTimer = null;
   shutdownRequested = true;
   if (shutdownComplete) return;
   event.preventDefault();
   if (shutdownPromise) return;
-  shutdownPromise = cancelCodexTakeover()
+  shutdownPromise = Promise.all([cancelLoginReattach(), cancelCodexTakeover()])
     .then(() => previewSession.shutdown())
-    .then(() => nativeEngineHost?.close())
+    .then(() => closeNativeEngineHost())
+    .then(() => localeWriteQueue)
+    .then(() => startupWriteQueue)
     .then(() => settingsWriteQueue)
     .then(() => logWriteQueue)
     .then(() => {
@@ -1062,13 +1359,19 @@ app.on("before-quit", (event) => {
     .catch((error) => {
       shutdownPromise = null;
       isQuitting = false;
+      shutdownRequested = false;
+      previewSession.reopen();
+      previewRecoveryPending = controlSessionPort !== null;
+      scheduleTrayRefresh();
       log({ stream: "stderr", text: `退出清理失败：${error.message}\n` });
       showMainWindow();
-      dialog.showErrorBox("退出清理未完成", "壁纸服务尚未确认退出，请稍后再次从托盘退出。详情见本地日志。");
+      if (previewRecoveryPending) mainWindow?.webContents.send("cwb:tray-action", "control-disconnected");
+      dialog.showErrorBox(t("quitCleanupTitle"), t("quitCleanupDetail"));
     });
 });
 
 app.on("will-quit", () => {
+  nextWallpaperShortcut.dispose();
   trayController?.destroy();
   trayController = null;
 });

@@ -9,6 +9,15 @@ export const DEFAULT_GLASS_EFFECTS = Object.freeze({
   sidebarBlur: true,
 });
 
+export const GLASS_QUICK_STYLES = Object.freeze({
+  minimal: Object.freeze({ liquidGlass: true, glassTint: "neutral", glassOpacity: 24,
+    glassBlur: 10, glassBorderOpacity: 10, glassSaturation: 115 }),
+  deep: Object.freeze({ liquidGlass: true, glassTint: "dark", glassOpacity: 64,
+    glassBlur: 22, glassBorderOpacity: 16, glassSaturation: 135 }),
+  crystal: Object.freeze({ liquidGlass: true, glassTint: "frost", glassOpacity: 52,
+    glassBlur: 26, glassBorderOpacity: 28, glassSaturation: 165 }),
+});
+
 // Serialized into the host bootstrap. Keep runtime dependencies in parameters.
 export function normalizeLiquidGlass(value, fallback, defaults = fallback) {
   const valid = (input) => typeof input === "number" && Number.isFinite(input);

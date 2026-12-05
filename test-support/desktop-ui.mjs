@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createContext, runInContext, runInNewContext } from "node:vm";
+import { desktopText, isDesktopLocale, normalizeLocale } from "../src/desktop-i18n.mjs";
 
-const rendererSource = await readFile(new URL("../src/renderer/renderer-desktop.mjs", import.meta.url), "utf8");
+export const rendererSource = (await readFile(new URL("../src/renderer/renderer-desktop.mjs", import.meta.url), "utf8"))
+  .replace(/^import .*;\r?\n/gm, "");
+export const rendererImports = { desktopText, isDesktopLocale, normalizeLocale };
+const i18nSource = await readFile(new URL("../bridge-runtime/public/workbench-i18n.js", import.meta.url), "utf8");
+export function workbenchI18n(window) {
+  const context = { window, URLSearchParams };
+  runInNewContext(i18nSource, context);
+  return context.cwbWorkbenchI18n;
+}
 export const controlUrl = "http://127.0.0.1:12345/abcdefghijklmnopqrstuv/";
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 const copy = (value) => JSON.parse(JSON.stringify(value));
@@ -11,7 +20,8 @@ export async function desktopRendererHarness(context, { apply, applyResult, rest
   const messages = [];
   const listeners = new Map();
   const timers = new Set();
-  const calls = { apply: [], restore: [], open: 0 };
+  const calls = { apply: [], restore: [], open: 0, locale: [] };
+  let trayAction;
   const frame = {
     src: "",
     contentWindow: { postMessage: (message, origin) => messages.push({ message: copy(message), origin }) },
@@ -19,10 +29,14 @@ export async function desktopRendererHarness(context, { apply, applyResult, rest
   const placeholderNodes = { strong: { textContent: "" }, p: { textContent: "" } };
   const placeholder = { hidden: false, querySelector: (selector) => placeholderNodes[selector] };
   const window = {
-    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
     cwbDesktop: {
       getState: async () => desktopState ?? ({ installations: [{ id: "isolated-codex" }], selectedId: "isolated-codex", port: 12345, adaptive: true }),
       getUpdateState: async () => ({ updateAvailable: false }),
+      setLocale: async (locale) => {
+        calls.locale.push(locale);
+        return { locale, resolvedLocale: locale };
+      },
       onUpdateState: () => {},
       openControlPanel: async () => { calls.open += 1; return { ok: true, url }; },
       applyCodex: (options) => {
@@ -33,7 +47,7 @@ export async function desktopRendererHarness(context, { apply, applyResult, rest
         calls.restore.push(copy(options));
         return restoreResult?.promise || Promise.resolve({ ok: true });
       },
-      onTrayAction: () => {},
+      onTrayAction: (listener) => { trayAction = listener; },
     },
     addEventListener: (type, listener) => listeners.set(type, listener),
     setTimeout: (callback, ms) => {
@@ -45,13 +59,14 @@ export async function desktopRendererHarness(context, { apply, applyResult, rest
   };
   context.after(() => { for (const timer of timers) clearTimeout(timer); });
   const sandbox = createContext({
-    window, URL,
+    window, URL, ...rendererImports,
     document: { querySelector: (selector) => selector === "#controlFrame" ? frame : placeholder },
   });
   runInContext(rendererSource, sandbox, { filename: "renderer-desktop.mjs" });
   await turn();
   const expectedUrl = new URL(url);
   expectedUrl.searchParams.set('workbenchTheme', storage.get('cwb.workbench.theme') || 'dark');
+  expectedUrl.searchParams.set('workbenchLocale', desktopState?.resolvedLocale || storage.get('lumina.workbench.locale') || 'zh-CN');
   assert.equal(frame.src, expectedUrl.href, "the actual renderer must seed the workbench theme before loading");
 
   function emit(message) {
@@ -63,6 +78,7 @@ export async function desktopRendererHarness(context, { apply, applyResult, rest
   emit({ type: "ready" });
   return {
     calls, messages, storage, frame,
+    tray: (action) => trayAction(action),
     emitFrom: (source, origin, message) => listeners.get('message')({ source, origin, data: { channel:'cwb-control', ...message } }),
     snapshot: () => copy(runInContext("desktopPayload()", sandbox)),
     execute: (action, payload = {}) => {
@@ -94,6 +110,7 @@ export async function embeddedHostHarness({ saving = false, error = false, contr
     setTimeout: (callback, duration) => { time += duration; queueMicrotask(callback); }, clearTimeout() {},
     fetch: (...args) => { requests.push(args); return new Promise((resolve) => fetches.push(resolve)); },
   };
+  window.cwbWorkbenchI18n = workbenchI18n();
   const documentHandlers = {};
   class Element { closest(selector) { this.selector = selector; return true; } }
   const document = { documentElement: { dataset: {} }, head: { append() {} }, createElement: () => ({}),

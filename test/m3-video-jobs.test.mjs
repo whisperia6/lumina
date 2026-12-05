@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { ConfigStore } from '../bridge-runtime/src/config-store.mjs';
@@ -47,6 +47,78 @@ test('cancel is immutable, stops before publish, releases cache lease only after
   assert.equal(await optimizer.optimizedFile('video', source, { encoder: 'software', fpsCap: 30 }), null);
   assert.equal(optimizer.cancel(job.id).status, 'cancelled');
   const next = optimizer.retry(job.id); assert.notEqual(next.id, job.id); await reached; optimizer.cancel(next.id); release(); await optimizer.wait();
+});
+
+test('an MP4 left before manifest publication is rebuilt and then reused', async t => {
+  const { optimizer, source, cache, attempts } = await fixture(t);
+  const options = { encoder: 'software' };
+  const first = optimizer.begin('video', options); await optimizer.wait();
+  const { cacheKey } = optimizer.job(first.id).result;
+  const directory = await cache.directory('video');
+  const manifest = path.join(directory, `${cacheKey}.json`);
+  const output = path.join(directory, `${cacheKey}.mp4`);
+  await rm(manifest);
+  await writeFile(output, 'incomplete output');
+  assert.equal(await optimizer.optimizedFile('video', source, options), null);
+  const retry = optimizer.begin('video', options); await optimizer.wait();
+  assert.equal(optimizer.job(retry.id).status, 'completed', optimizer.job(retry.id).error);
+  assert.equal(await readFile(output, 'utf8'), 'verified cache');
+  assert.equal(await optimizer.optimizedFile('video', source, options), output);
+  assert.equal(attempts.length, 2);
+  await writeFile(manifest, 'null');
+  const broken = optimizer.begin('video', options); await optimizer.wait();
+  assert.equal(optimizer.job(broken.id).status, 'completed', optimizer.job(broken.id).error);
+  assert.equal(attempts.length, 3);
+});
+
+test('an orphan cache entry that is a junction is never removed or followed', async t => {
+  const { optimizer, cache, root, attempts } = await fixture(t);
+  const options = { encoder: 'software' };
+  const first = optimizer.begin('video', options); await optimizer.wait();
+  const { cacheKey } = optimizer.job(first.id).result;
+  const directory = await cache.directory('video');
+  const output = path.join(directory, `${cacheKey}.mp4`);
+  await rm(path.join(directory, `${cacheKey}.json`));
+  await rm(output);
+  const elsewhere = path.join(root, 'elsewhere');
+  await mkdir(elsewhere);
+  await writeFile(path.join(elsewhere, 'keep'), 'untouched');
+  await symlink(elsewhere, output, process.platform === 'win32' ? 'junction' : 'dir');
+  const retry = optimizer.begin('video', options); await optimizer.wait();
+  assert.equal(optimizer.job(retry.id).error, 'video_cache_conflict');
+  assert.equal(attempts.length, 1);
+  assert.equal((await lstat(output)).isSymbolicLink(), true);
+  assert.equal(await readFile(path.join(elsewhere, 'keep'), 'utf8'), 'untouched');
+});
+
+test('orphan cleanup rejects replacement of the video directory after resolving the MP4', async t => {
+  const { optimizer, cache, root, attempts } = await fixture(t);
+  const options = { encoder: 'software' };
+  const first = optimizer.begin('video', options);
+  await optimizer.wait();
+  const { cacheKey } = optimizer.job(first.id).result;
+  const directory = await cache.directory('video');
+  const originalDirectory = path.join(root, 'original-video');
+  const elsewhere = path.join(root, 'elsewhere');
+  const filename = `${cacheKey}.mp4`;
+  await rm(path.join(directory, `${cacheKey}.json`));
+  await mkdir(elsewhere);
+  await writeFile(path.join(elsewhere, filename), 'outside cache');
+  const resolve = cache.resolve.bind(cache);
+  cache.resolve = async relative => {
+    const file = await resolve(relative);
+    if (relative === `video/${filename}`) {
+      await rename(directory, originalDirectory);
+      await symlink(elsewhere, directory, process.platform === 'win32' ? 'junction' : 'dir');
+    }
+    return file;
+  };
+  const retry = optimizer.begin('video', options);
+  await optimizer.wait();
+  assert.equal(optimizer.job(retry.id).error, 'video_cache_conflict');
+  assert.equal(attempts.length, 1);
+  assert.equal(await readFile(path.join(elsewhere, filename), 'utf8'), 'outside cache');
+  assert.equal(await readFile(path.join(originalDirectory, filename), 'utf8'), 'verified cache');
 });
 test('invalid/truncated output and source replacement cannot publish or overwrite original', async t => {
   const { optimizer, cache, source, tools } = await fixture(t);

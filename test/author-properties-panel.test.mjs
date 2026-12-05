@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAuthorPropertiesPanel } from '../bridge-runtime/src/author-properties-panel.mjs';
+import { workbenchI18n } from '../test-support/desktop-ui.mjs';
 
 class Element {
   children = []; dataset = {}; handlers = {}; disabled = false;
@@ -17,7 +18,7 @@ const state = () => ({ id: 'a', revision: 1, values: { enabled: true, speed: 3, 
     text: { type: 'textinput', label: 'text' } }, live: { phase: 'unavailable', method: 'none', values: {} } });
 function fixture({ fetchState = async () => state(), saveState = async () => state(), uploadFile = null, uploadDirectory = null } = {}) {
   const doc = { createElement: (tag) => new Element(tag, doc) }, root = new Element('details', doc), errors = [];
-  const panel = createAuthorPropertiesPanel({ root, fetchState, saveState, uploadFile, uploadDirectory, onError: (e) => errors.push(e) });
+  const panel = createAuthorPropertiesPanel({ root, i18n: workbenchI18n(), fetchState, saveState, uploadFile, uploadDirectory, onError: (e) => errors.push(e) });
   return { root, panel, errors };
 }
 test('typed inputs and author labels are text nodes; unavailable engine never claims actual readback', async () => {

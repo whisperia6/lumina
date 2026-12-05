@@ -97,7 +97,8 @@ async function main() {
     report.sceneDynamicRatio = difference(a, b); assert.ok(report.sceneDynamicRatio > .001);
     await click('#authorPropertiesPanel [data-author-refresh]');
     await wait(async () => (await getProperties()).live.method === 'engine-readback');
-    await wait(() => evaluate(`document.querySelector('#authorPropertiesPanel p').textContent.includes('实际属性读回')`));
+  await wait(() => evaluate(`['authorSceneReadback', 'authorWorkbenchReadback'].some(key =>
+    document.querySelector('#authorPropertiesPanel p').textContent.startsWith(cwbWorkbenchI18n.t(key)))`));
     await snapshot('author-panel-ready');
     assert.equal(active.status().boundary.navigationsRejected, 0);
   });
@@ -128,7 +129,7 @@ async function main() {
     await fs.rename(file, backup); await fs.mkdir(file);
     try {
       await click('#authorPropertiesPanel input[type="checkbox"]');
-      await wait(() => evaluate(`document.querySelector('#authorPropertiesPanel p').textContent.includes('已恢复上次确认值')`));
+  await wait(() => evaluate(`document.querySelector('#authorPropertiesPanel p').textContent === cwbWorkbenchI18n.t('authorSaveFailed')`));
       assert.equal(await evaluate(`document.querySelector('#authorPropertiesPanel input[type="checkbox"]').checked`), savedValue);
       assert.equal(store.get().authorProperties['3233141951'][savedKey], savedValue);
       assert.equal((await active.properties()).values[savedKey], savedValue); assert.equal(await fs.readFile(backup, 'utf8'), before);

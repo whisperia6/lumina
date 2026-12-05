@@ -1,25 +1,25 @@
 import { createReadStream, createWriteStream } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { CONTENT_RATINGS, MAX_LIBRARY_ITEMS } from './library-policy.mjs';
+import { canonicalManagedDirectory, sameManagedPath as samePath } from './managed-directory.mjs';
 
 export const MAX_IMPORT_BYTES = 20 * 1024 ** 3;
 const MARKER = '.cwb-library.json';
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 const EXTENSIONS = new Map([['.png', 'image'], ['.jpg', 'image'], ['.jpeg', 'image'], ['.mp4', 'video']]);
 
-function fail(message, statusCode = 400) {
+function fail(errorCode, message, statusCode = 400) {
   const error = new Error(message);
+  error.errorCode = errorCode;
   error.statusCode = statusCode;
   return error;
 }
 
-function samePath(a, b) {
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
+const unsafeDirectory = () => fail('library_reparse_dir', '资源目录不能是链接或重解析目录');
 
 /** File signatures and container boundaries, not a promise of codec support. */
 async function validateMedia(file, extension, size) {
@@ -35,34 +35,34 @@ async function validateMedia(file, extension, size) {
         || tail.toString('hex') !== '0000000049454e44ae426082'
         || head.readUInt32BE(16) === 0 || head.readUInt32BE(20) === 0
         || head.readUInt32BE(16) * head.readUInt32BE(20) > 64 * 1024 ** 2) {
-        throw fail('PNG 文件签名、尺寸或结尾无效');
+        throw fail('invalid_png', 'PNG 文件签名、尺寸或结尾无效');
       }
     } else if (extension === '.jpg') {
       if (size < 4 || head.subarray(0, 3).toString('hex') !== 'ffd8ff'
-        || tail.subarray(10).toString('hex') !== 'ffd9') throw fail('JPG 文件签名或结尾无效');
+        || tail.subarray(10).toString('hex') !== 'ffd9') throw fail('invalid_jpg', 'JPG 文件签名或结尾无效');
     } else {
-      if (size < 32 || head.toString('ascii', 4, 8) !== 'ftyp') throw fail('MP4 文件签名无效');
+      if (size < 32 || head.toString('ascii', 4, 8) !== 'ftyp') throw fail('invalid_mp4', 'MP4 文件签名无效');
       let offset = 0;
       let boxes = 0;
       const found = new Set();
       while (offset < size && boxes++ < 10_000) {
         const header = Buffer.alloc(16);
         const { bytesRead } = await handle.read(header, 0, Math.min(16, size - offset), offset);
-        if (bytesRead < 8) throw fail('MP4 容器被截断');
+        if (bytesRead < 8) throw fail('mp4_truncated', 'MP4 容器被截断');
         const type = header.toString('ascii', 4, 8);
         let length = header.readUInt32BE(0);
         if (length === 1) {
-          if (bytesRead < 16) throw fail('MP4 大文件块被截断');
+          if (bytesRead < 16) throw fail('mp4_box_truncated', 'MP4 大文件块被截断');
           const wide = header.readBigUInt64BE(8);
-          if (wide > BigInt(Number.MAX_SAFE_INTEGER)) throw fail('MP4 文件块过大');
+          if (wide > BigInt(Number.MAX_SAFE_INTEGER)) throw fail('mp4_box_too_large', 'MP4 文件块过大');
           length = Number(wide);
-          if (length < 16) throw fail('MP4 大文件块无效');
+          if (length < 16) throw fail('mp4_extended_box_invalid', 'MP4 大文件块无效');
         } else if (length === 0) length = size - offset;
-        if (length < 8 || length > size - offset) throw fail('MP4 文件块长度无效');
+        if (length < 8 || length > size - offset) throw fail('mp4_box_length_invalid', 'MP4 文件块长度无效');
         found.add(type);
         offset += length;
       }
-      if (offset !== size || !found.has('moov') || !found.has('mdat')) throw fail('MP4 缺少完整媒体或索引块');
+      if (offset !== size || !found.has('moov') || !found.has('mdat')) throw fail('mp4_incomplete', 'MP4 缺少完整媒体或索引块');
     }
   } finally {
     await handle.close();
@@ -106,8 +106,8 @@ export class AssetLibrary {
   }
 
   #idle() {
-    if (this.#closed) throw fail('资源库正在退出', 409);
-    if (this.busy) throw fail('资源任务正在进行，请等待或取消后重试', 409);
+    if (this.#closed) throw fail('library_closing', '资源库正在退出', 409);
+    if (this.busy) throw fail('library_busy', '资源任务正在进行，请等待或取消后重试', 409);
   }
 
   #newJob(kind, total) {
@@ -116,16 +116,16 @@ export class AssetLibrary {
       if (job.status === 'queued' && Date.now() - job.createdAt > 60_000) job.status = 'cancelled';
       if (TERMINAL.has(job.status) && this.#jobs.size >= 64) this.#jobs.delete(id);
     }
-    if (this.#jobs.size >= 64) throw fail('待处理任务过多，请先取消旧任务', 429);
+    if (this.#jobs.size >= 64) throw fail('library_job_limit', '待处理任务过多，请先取消旧任务', 429);
     const job = { id: randomUUID(), kind, status: 'queued', bytes: 0, total,
-      createdAt: Date.now(), controller: new AbortController(), work: null, result: null, error: null };
+      createdAt: Date.now(), controller: new AbortController(), work: null, result: null, error: null, errorCode: null };
     this.#jobs.set(job.id, job);
     return job;
   }
 
   #job(id) {
     const job = this.#jobs.get(id);
-    if (!job) throw fail('资源任务不存在', 404);
+    if (!job) throw fail('library_job_missing', '资源任务不存在', 404);
     return job;
   }
 
@@ -136,23 +136,24 @@ export class AssetLibrary {
       job.status = 'cancelled';
     }
     return { id: job.id, kind: job.kind, status: job.status, bytes: job.bytes, total: job.total,
-      result: job.result, error: job.error, cancellable: !TERMINAL.has(job.status) && job.status !== 'committing' };
+      result: job.result, error: job.error, errorCode: job.errorCode,
+      cancellable: !TERMINAL.has(job.status) && job.status !== 'committing' };
   }
 
   async resolve(id) {
     const asset = this.#store.get().library.assets.find((item) => item.id === id);
-    if (!asset) throw fail('导入资源不存在', 404);
+    if (!asset) throw fail('library_asset_missing', '导入资源不存在', 404);
     return this.#file(this.directory, asset);
   }
 
   beginImport({ filename, size, rating = 'unrated' } = {}) {
     if (typeof filename !== 'string' || !filename || filename.length > 255
-      || /[\\/\x00-\x1f]/.test(filename)) throw fail('文件名无效');
+      || /[\\/\x00-\x1f]/.test(filename)) throw fail('invalid_filename', '文件名无效');
     let extension = path.extname(filename).toLowerCase();
-    if (!EXTENSIONS.has(extension)) throw fail('只允许导入 JPG、PNG 或 MP4');
+    if (!EXTENSIONS.has(extension)) throw fail('unsupported_type', '只允许导入 JPG、PNG 或 MP4');
     if (extension === '.jpeg') extension = '.jpg';
-    if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_IMPORT_BYTES) throw fail('文件为空或超过 20 GiB 上限', 413);
-    if (!CONTENT_RATINGS.includes(rating)) throw fail('内容分级无效');
+    if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_IMPORT_BYTES) throw fail('file_too_large', '文件为空或超过 20 GiB 上限', 413);
+    if (!CONTENT_RATINGS.includes(rating)) throw fail('invalid_rating', '内容分级无效');
     const job = this.#newJob('import', size);
     job.metadata = { extension, rating, title: path.basename(filename, path.extname(filename)).slice(0, 200) };
     return this.getJob(job.id);
@@ -183,6 +184,7 @@ export class AssetLibrary {
       } catch (error) {
         job.status = job.controller.signal.aborted ? 'cancelled' : 'failed';
         job.error = error.statusCode ? error.message : '文件操作或配置保存失败，原配置已保留';
+        job.errorCode = error.errorCode ?? (error.statusCode ? null : 'library_write_failed');
       } finally {
         this.#active = null;
       }
@@ -192,24 +194,18 @@ export class AssetLibrary {
   }
 
   async #root(directory, create = false) {
-    const resolved = path.resolve(directory);
-    if (create) {
-      if (samePath(resolved, this.#defaultDirectory)) await mkdir(path.dirname(resolved), { recursive: true });
-      await mkdir(resolved).catch((error) => { if (error.code !== 'EEXIST') throw error; });
-    }
-    const info = await lstat(resolved);
-    if (!info.isDirectory() || info.isSymbolicLink() || !samePath(await realpath(resolved), resolved)) {
-      throw fail('资源目录不能是链接或重解析目录');
-    }
+    const resolved = await canonicalManagedDirectory(directory, unsafeDirectory, {
+      create, recursive: samePath(path.resolve(directory), this.#defaultDirectory),
+    });
     const marker = path.join(resolved, MARKER);
     try {
       const entry = await lstat(marker);
-      if (!entry.isFile() || entry.isSymbolicLink() || entry.size > 4096) throw fail('资源目录归属标记无效');
+      if (!entry.isFile() || entry.isSymbolicLink() || entry.size > 4096) throw fail('library_marker_invalid', '资源目录归属标记无效');
       const value = JSON.parse(await readFile(marker, 'utf8'));
-      if (value.app !== 'CodexWallpaperBridge' || value.owner !== this.#owner) throw fail('不能使用其他配置管理的资源目录');
+      if (value.app !== 'CodexWallpaperBridge' || value.owner !== this.#owner) throw fail('library_owner_mismatch', '不能使用其他配置管理的资源目录');
     } catch (error) {
       if (error.code !== 'ENOENT' || !create || (await readdir(resolved)).length !== 0) {
-        throw fail('目录不是本程序管理的空目录或资源库');
+        throw fail('library_unmanaged_dir', '目录不是本程序管理的空目录或资源库');
       }
       await writeFile(marker, JSON.stringify({ app: 'CodexWallpaperBridge', owner: this.#owner, version: 1 }),
         { flag: 'wx', mode: 0o600 });
@@ -222,7 +218,7 @@ export class AssetLibrary {
     const file = path.join(root, asset.fileName);
     const info = await lstat(file);
     if (!info.isFile() || info.isSymbolicLink() || info.size !== asset.size
-      || !samePath(await realpath(file), file)) throw fail('资源文件已变化或不是受管普通文件');
+      || !samePath(await realpath(file), file)) throw fail('library_file_changed', '资源文件已变化或不是受管普通文件');
     return file;
   }
 
@@ -231,14 +227,14 @@ export class AssetLibrary {
     let size = 0;
     const meter = new Transform({ transform(chunk, encoding, callback) {
       size += chunk.length;
-      if (size > maximum) { callback(fail('实际文件长度超过声明大小', 413)); return; }
+      if (size > maximum) { callback(fail('upload_too_long', '实际文件长度超过声明大小', 413)); return; }
       hash.update(chunk);
       job.bytes += chunk.length;
       callback(null, chunk);
     } });
     await pipeline(source, meter, createWriteStream(destination, { flags: 'wx', mode: 0o600 }),
       { signal: job.controller.signal });
-    if (size !== maximum) throw fail('文件未完整传输');
+    if (size !== maximum) throw fail('upload_incomplete', '文件未完整传输');
     return hash.digest('hex');
   }
 
@@ -246,7 +242,7 @@ export class AssetLibrary {
     this.#idle();
     const job = this.#job(id);
     if (job.kind !== 'import' || job.status !== 'queued' || Date.now() - job.createdAt > 60_000) {
-      throw fail('任务已结束、过期或已经开始传输', 409);
+      throw fail('library_job_inactive', '任务已结束、过期或已经开始传输', 409);
     }
     return this.#run(job, async () => {
       const root = await this.#root(this.directory, true);
@@ -260,10 +256,10 @@ export class AssetLibrary {
         const existing = config.library.assets.find((asset) => asset.hash === hash);
         if (existing) {
           const file = await this.#file(root, existing);
-          if (await digestFile(file, job.controller.signal) !== hash) throw fail('已存在的资源内容已变化');
+          if (await digestFile(file, job.controller.signal) !== hash) throw fail('library_asset_changed', '已存在的资源内容已变化');
           return { assetId: existing.id, deduplicated: true };
         }
-        if (config.library.assets.length >= MAX_LIBRARY_ITEMS) throw fail('资源库已达到数量上限', 413);
+        if (config.library.assets.length >= MAX_LIBRARY_ITEMS) throw fail('library_asset_limit', '资源库已达到数量上限', 413);
         const asset = { id: `upload:${hash}`, hash, fileName: `${hash}${job.metadata.extension}`,
           size: job.total, title: job.metadata.title, type: EXTENSIONS.get(job.metadata.extension), rating: job.metadata.rating };
         const target = path.join(root, asset.fileName);
@@ -302,12 +298,12 @@ export class AssetLibrary {
     return this.mutate(async () => {
       const config = this.#store.get();
       const asset = config.library.assets.find((item) => item.id === id);
-      if (!asset) throw fail('只能移除本程序导入的资源');
+      if (!asset) throw fail('library_remove_not_imported', '只能移除本程序导入的资源');
       let file;
       let trash;
       try {
         file = await this.#file(this.directory, asset);
-        if (await digestFile(file) !== asset.hash) throw fail('资源内容已变化，未执行删除');
+        if (await digestFile(file) !== asset.hash) throw fail('library_remove_file_changed', '资源内容已变化，未执行删除');
         trash = path.join(this.directory, `${randomUUID()}.trash`);
         await rename(file, trash);
       } catch (error) {
@@ -316,10 +312,14 @@ export class AssetLibrary {
       try {
         const ratings = { ...config.library.ratings };
         delete ratings[id];
+        const lastUsedAtById = { ...config.library.lastUsedAtById };
+        delete lastUsedAtById[id];
         await this.#store.set({
-          selectedId: config.selectedId === id ? selectedId : config.selectedId,
+          ...(config.selectedId === id ? { selectedId } : {}),
           library: { assets: config.library.assets.filter((item) => item.id !== id),
-            hiddenIds: config.library.hiddenIds.filter((item) => item !== id), ratings },
+            hiddenIds: config.library.hiddenIds.filter((item) => item !== id), ratings,
+            favoriteIds: config.library.favoriteIds.filter((item) => item !== id),
+            pinnedIds: config.library.pinnedIds.filter((item) => item !== id), lastUsedAtById },
         });
       } catch (error) {
         if (trash) await rename(trash, file);
@@ -333,16 +333,20 @@ export class AssetLibrary {
 
   async beginMigration(parent) {
     if (typeof parent !== 'string' || !path.isAbsolute(parent) || parent.includes('\0') || parent.length > 4096) {
-      throw fail('请选择已存在的绝对目录');
+      throw fail('library_invalid_destination', '请选择已存在的绝对目录');
     }
     this.#idle();
-    const destination = path.join(await realpath(parent), 'CodexWallpaperBridge-library');
+    const destination = path.join(await canonicalManagedDirectory(parent, unsafeDirectory), 'CodexWallpaperBridge-library');
     const config = this.#store.get();
     const source = this.directory;
     const job = this.#newJob('migrate', config.library.assets.reduce((sum, asset) => sum + asset.size, 0));
     void this.#run(job, async () => {
-      if (samePath(source, destination)) return { sourceRetained: true, unchanged: true };
+      const sourceRoot = await canonicalManagedDirectory(source, unsafeDirectory).catch(error => {
+        if (error.code === 'ENOENT' && !config.library.assets.length) return null;
+        throw error;
+      });
       const root = await this.#root(destination, true);
+      if (sourceRoot && samePath(sourceRoot, root)) return { sourceRetained: true, unchanged: true };
       const created = [];
       const partials = [];
       let committed = false;
@@ -356,14 +360,14 @@ export class AssetLibrary {
           catch (error) { if (error.code !== 'ENOENT') throw error; }
           if (exists) {
             const valid = await this.#file(root, asset);
-            if (await digestFile(valid, job.controller.signal) !== asset.hash) throw fail('目标目录存在同名不同内容的文件');
+            if (await digestFile(valid, job.controller.signal) !== asset.hash) throw fail('library_migration_conflict', '目标目录存在同名不同内容的文件');
             job.bytes += asset.size;
             continue;
           }
           const temporary = path.join(root, `${job.id}-${partials.length}.part`);
           partials.push(temporary);
           const hash = await this.#stream(createReadStream(file), temporary, job, asset.size);
-          if (hash !== asset.hash) throw fail('源资源内容已变化，迁移未提交');
+          if (hash !== asset.hash) throw fail('library_migration_source_changed', '源资源内容已变化，迁移未提交');
           job.controller.signal.throwIfAborted();
           const reservation = await open(target, 'wx', 0o600);
           await reservation.close();

@@ -41,6 +41,71 @@ async function fixture(t, options = {}) {
   return { root, store, server, api, upload, original };
 }
 
+test('config and library saves report partial host sync without persisting runtime state', async t => {
+  let active = true;
+  const hostSync = [{ hostType: 'codex', status: 'updated' }, { hostType: 'antigravity', status: 'failed' }];
+  const { api, store } = await fixture(t, {
+    getInjectionStatus: () => ({ injectorActive: active }),
+    onConfigChange: async () => ({ hostSync: hostSync.map(result => ({ ...result, error: 'private' })) }),
+  });
+  const saved = await api('config', { effects: { brightness: 51 } });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.config.effects.brightness, 51);
+  assert.deepEqual(saved.hostSync, hostSync);
+  const managed = await api('library/manage', { action: 'rating', ids: ['we'], rating: 'everyone' });
+  assert.equal(managed.status, 200);
+  assert.deepEqual(managed.hostSync, hostSync);
+  const config = await api('config', undefined, 'GET');
+  assert.equal(config.injected, true);
+  assert.equal(config.config.injected, undefined);
+  assert.doesNotMatch(await readFile(store.filePath, 'utf8'), /injected|hostSync|private/);
+  active = false;
+  assert.equal((await api('config', undefined, 'GET')).injected, false);
+});
+
+test('manual selection records recent usage only after host sync succeeds', async t => {
+  let failSync = true;
+  const { api, store } = await fixture(t, {
+    onConfigChange: async () => {
+      if (failSync) throw new Error('onConfigUpdated failed');
+    },
+  });
+  const savedUsage = async () => JSON.parse(await readFile(store.filePath, 'utf8')).library.lastUsedAtById;
+
+  assert.equal((await api('config', { selectedId: 'we' })).status, 500);
+  assert.deepEqual(await savedUsage(), {});
+
+  failSync = false;
+  const startedAt = Date.now();
+  const saved = await api('config', { selectedId: 'we' });
+  assert.equal(saved.status, 200);
+  assert.ok(saved.config.library.lastUsedAtById.we >= startedAt);
+  assert.deepEqual(await savedUsage(), saved.config.library.lastUsedAtById);
+
+  failSync = true;
+  assert.equal((await api('config', { selectedId: 'we' })).status, 500);
+  assert.deepEqual(await savedUsage(), saved.config.library.lastUsedAtById);
+});
+
+test('invalid PNG import exposes a stable error code on upload and status reads', async t => {
+  const { api, server } = await fixture(t);
+  const unsupported = await api('library/jobs', { kind: 'import', filename: 'bad.gif', size: 1 });
+  assert.equal(unsupported.status, 400);
+  assert.equal(unsupported.errorCode, 'unsupported_type');
+  const created = await api('library/jobs', { kind: 'import', filename: 'bad.png', size: 1 });
+  assert.equal(created.status, 202);
+  const route = `library/jobs/${created.job.id}`;
+  const response = await fetch(new URL(`api/${route}/content`, server.baseUrl), {
+    method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: 'x',
+  });
+  assert.equal(response.status, 200);
+  const { job } = await response.json();
+  assert.equal(job.status, 'failed');
+  assert.equal(job.errorCode, 'invalid_png');
+  assert.equal(job.error, 'PNG 文件签名、尺寸或结尾无效');
+  assert.deepEqual((await api(route, undefined, 'GET')).job, job);
+});
+
 test('image import -> inventory -> bounded injection -> token-scoped Range -> remove', async (t) => {
   const { server, store, api, upload, original } = await fixture(t);
   const id = await upload();
@@ -154,4 +219,76 @@ test('host-sync failure reports persisted metadata instead of claiming rollback'
   assert.equal(result.saved, true);
   assert.deepEqual(store.get().library.hiddenIds, ['we']);
   assert.doesNotMatch(JSON.stringify(result), /private host failure/);
+});
+
+test('favorite and pin writes are authenticated, idempotent and independent of injection and rescan', async t => {
+  let applies = 0;
+  const { api, server, store } = await fixture(t, { onConfigChange: () => { applies++; } });
+  const flag = { id: 'we', flag: 'favorite', enabled: true };
+  assert.equal((await api('library/flag', flag, 'POST', { Origin: 'https://untrusted.invalid' })).status, 403);
+  assert.equal((await fetch(new URL('/wrong-token/api/library/flag', server.origin),
+    { method: 'POST', body: JSON.stringify(flag) })).status, 404);
+  assert.equal((await api('library/flag', undefined, 'GET')).status, 405);
+  assert.equal((await api('library/flag', { ...flag, flag: 'hidden' })).status, 400);
+  assert.equal((await api('library/flag', { ...flag, enabled: 1 })).status, 400);
+  assert.equal((await api('library/flag', { ...flag, id: 'missing' })).status, 404);
+  const revision = store.revision;
+  const [favorite, pin] = await Promise.all([
+    api('library/flag', flag), api('library/flag', { ...flag, flag: 'pinned' }),
+  ]);
+  assert.deepEqual(favorite, { status: 200, favoriteIds: ['we'] });
+  assert.deepEqual(pin, { status: 200, pinnedIds: ['we'] });
+  assert.deepEqual(await api('library/flag', flag), favorite);
+  const persisted = JSON.parse(await readFile(store.filePath, 'utf8')).library;
+  assert.deepEqual(persisted.favoriteIds, ['we']);
+  assert.deepEqual(persisted.pinnedIds, ['we']);
+  assert.equal(store.revision, revision);
+  assert.equal(applies, 0);
+  const projects = await server.projects();
+  server.setProjects([]);
+  assert.deepEqual((await api('inventory', undefined, 'GET')).projects, []);
+  assert.deepEqual(store.get().library.favoriteIds, ['we']);
+  assert.deepEqual(store.get().library.pinnedIds, ['we']);
+  server.setProjects(projects);
+  assert.deepEqual(await api('library/flag', { ...flag, enabled: false }), { status: 200, favoriteIds: [] });
+  assert.deepEqual(await api('library/flag', { ...flag, flag: 'pinned', enabled: false }), { status: 200, pinnedIds: [] });
+  assert.equal(applies, 0);
+});
+
+test('recent usage is recorded with a committed selection and removed only for the deleted import', async t => {
+  const preloaded = [];
+  const { api, server, store, upload } = await fixture(t, {
+    onScenePreload: (id) => { preloaded.push(id); },
+  });
+  server.setProjects([...await server.projects(), { id: 'scene', type: 'scene' }]);
+  const preload = await fetch(new URL('api/scene-preload', server.baseUrl), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 'scene' }),
+  });
+  assert.equal(preload.status, 200);
+  assert.equal((await preload.json()).ok, true);
+  assert.deepEqual(preloaded, ['scene']);
+  assert.equal((await api('config', { selectedId: 'missing' })).status, 409);
+  assert.equal((await api('config', { library: { lastUsedAtById: { scene: 20 } } })).status, 400);
+  assert.deepEqual(store.get().library.lastUsedAtById, {});
+  const startedAt = Date.now();
+  assert.equal((await api('config', { wallpaperId: 'we' })).status, 200);
+  const workshopUsage = store.get().library.lastUsedAtById.we;
+  assert.ok(workshopUsage >= startedAt && workshopUsage <= Date.now());
+  await api('config', { effects: { brightness: 80 } });
+  assert.deepEqual(store.get().library.lastUsedAtById, { we: workshopUsage });
+
+  const id = await upload();
+  for (const project of ['we', id]) {
+    for (const flag of ['favorite', 'pinned']) {
+      assert.equal((await api('library/flag', { id: project, flag, enabled: true })).status, 200);
+    }
+  }
+  assert.equal((await api('config', { selectedId: id })).status, 200);
+  assert.ok(JSON.parse(await readFile(store.filePath, 'utf8')).library.lastUsedAtById[id] >= startedAt);
+  assert.equal((await api('library/manage', { action: 'remove', ids: [id] })).status, 200);
+  const { library, selectedId } = store.get();
+  assert.equal(selectedId, 'we');
+  assert.deepEqual(library.favoriteIds, ['we']);
+  assert.deepEqual(library.pinnedIds, ['we']);
+  assert.deepEqual(library.lastUsedAtById, { we: workshopUsage });
 });

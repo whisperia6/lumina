@@ -7,9 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-import { DEFAULT_CONFIG, mergeConfig, normalizeConfig } from './config-store.mjs';
+import { DEFAULT_CONFIG, mergeConfig, normalizeConfig, recordSelectionUsage } from './config-store.mjs';
 import { AssetLibrary } from './asset-library.mjs';
-import { CONTENT_RATINGS, eligibleProjects, projectPolicy } from './library-policy.mjs';
+import { CONTENT_RATINGS, eligibleProjects, projectPolicy, validProjectId } from './library-policy.mjs';
+import { GLASS_QUICK_STYLES } from './liquid-glass.mjs';
 import { PlaylistController } from './playlist-controller.mjs';
 import { PLAYLIST_LIMITS } from './playlists.mjs';
 import { AuthorPropertyController } from './author-property-controller.mjs';
@@ -191,6 +192,7 @@ function parseRange(header, size) {
 }
 
 function sendFile(request, response, entry, { range = false, cache = false, cors = true, headers: extraHeaders = {} } = {}) {
+  if (response.destroyed || request.destroyed || response.writableEnded) return;
   const method = request.method || 'GET';
   const size = entry.stat.size;
   const headers = {
@@ -235,12 +237,7 @@ function sendFile(request, response, entry, { range = false, cache = false, cors
   }
 
   const stream = createReadStream(entry.path, bounds ? { start, end } : undefined);
-  stream.on('error', () => {
-    if (!response.headersSent) plain(response, 500, 'Unable to read file');
-    else response.destroy();
-  });
-  request.on('aborted', () => stream.destroy());
-  stream.pipe(response);
+  return pipeline(stream, response).catch(() => { response.destroy(); });
 }
 
 async function readJsonBody(request, maximumBytes = MAX_JSON_BODY_BYTES) {
@@ -329,18 +326,23 @@ function inventoryStats(projects) {
 function memoryConfigStore(initialConfig = DEFAULT_CONFIG) {
   let config = normalizeConfig(initialConfig);
   let revision = 0;
+  let selectionRevision = 0;
   return {
     get revision() { return revision; },
+    get selectionRevision() { return selectionRevision; },
     get() {
       return JSON.parse(JSON.stringify(config));
     },
-    async set(patch, { ifRevision } = {}) {
-      if (ifRevision !== undefined && ifRevision !== revision) {
+    async set(patch, { ifRevision, ifSelectionRevision, selectedAt, advanceRevision = true, withSelectionRevision = false } = {}) {
+      if ((ifRevision !== undefined && ifRevision !== revision)
+        || (ifSelectionRevision !== undefined && ifSelectionRevision !== selectionRevision)) {
         throw Object.assign(new Error('配置已更新，忽略过期媒体反馈'), { statusCode: 409 });
       }
-      config = mergeConfig(config, patch);
-      revision++;
-      return this.get();
+      const next = mergeConfig(config, patch, DEFAULT_CONFIG, { selectedAt });
+      if (patch?.selectedId !== undefined || patch?.wallpaperId !== undefined || next.selectedId !== config.selectedId) selectionRevision++;
+      config = next;
+      if (advanceRevision) revision++;
+      return withSelectionRevision ? { config: this.get(), selectionRevision } : this.get();
     },
     async setAuthorProperties(id, values, { ifRevision } = {}) {
       if (ifRevision !== undefined && ifRevision !== revision) throw Object.assign(new Error('配置已更新，请重新读取作者属性'), { statusCode: 409 });
@@ -357,6 +359,21 @@ function publicHostEndpoint(entry) {
 
 function publicHostEndpoints(entries) {
   return entries.slice(0, HOST_TYPES.length).map(publicHostEndpoint).filter(Boolean);
+}
+
+function publicHostSync(result) {
+  if (!Array.isArray(result?.hostSync)) return {};
+  const hostSync = HOST_TYPES.flatMap(hostType => {
+    const status = result.hostSync.find(entry => entry?.hostType === hostType)?.status;
+    return ['updated', 'deferred', 'detached', 'failed'].includes(status) ? [{ hostType, status }] : [];
+  });
+  return { hostSync };
+}
+
+function hostSyncFailed(result) {
+  const { hostSync } = publicHostSync(result);
+  return result?.ok === false || (hostSync?.some(({ status }) => status === 'failed')
+    && !hostSync.some(({ status }) => status === 'updated'));
 }
 
 function publicActionResult(result) {
@@ -417,6 +434,7 @@ export class MediaServer {
   #configStore;
   #onAction;
   #onConfigChange;
+  #getInjectionStatus;
   #server = null;
   #port = null;
   #configLoaded = false;
@@ -440,6 +458,7 @@ export class MediaServer {
     initialConfig = DEFAULT_CONFIG,
     onAction = null,
     onConfigChange = null,
+    getInjectionStatus = null,
     onAuthorProperties = null,
     onScenePreload = null,
     media = null,
@@ -459,6 +478,7 @@ export class MediaServer {
     if (onConfigChange !== null && typeof onConfigChange !== 'function') {
       throw new TypeError('onConfigChange must be a function');
     }
+    if (getInjectionStatus !== null && typeof getInjectionStatus !== 'function') throw new TypeError('getInjectionStatus must be a function');
     if (onScenePreload !== null && typeof onScenePreload !== 'function') throw new TypeError('onScenePreload must be a function');
     this.token = token;
     this.host = LOOPBACK_HOST;
@@ -469,6 +489,7 @@ export class MediaServer {
     this.#library = this.#configStore.filePath ? new AssetLibrary({ configStore: this.#configStore }) : null;
     this.#onAction = onAction;
     this.#onConfigChange = onConfigChange;
+    this.#getInjectionStatus = getInjectionStatus;
     this.#onScenePreload = onScenePreload;
     this.#media = media;
     this.#cache = this.#configStore.filePath ? new ManagedCache({ configStore: this.#configStore, env: cacheEnv }) : null;
@@ -479,7 +500,10 @@ export class MediaServer {
     this.#scenePreviews = this.#createScenePreviews();
     this.#playlists = new PlaylistController({ configStore: this.#configStore,
       getProjects: () => this.projects(), busy: () => Boolean(this.#library?.busy),
-      apply: (config, patch) => this.#onConfigChange?.(config, patch),
+      apply: async (config, patch) => {
+        const result = await this.#onConfigChange?.(config, patch);
+        if (hostSyncFailed(result)) throw new Error('宿主切换失败');
+      },
       preload: onScenePreload,
       available: async (project) => {
         const candidate = ['image', 'video'].includes(project.type) ? mediaCandidate(project)
@@ -672,6 +696,10 @@ export class MediaServer {
     }
     if (route === 'api/config') {
       await this.#config(request, response);
+      return;
+    }
+    if (route === 'api/desktop-playback') {
+      await this.#desktopPlayback(request, response);
       return;
     }
     if (route.startsWith('api/author-properties/')) {
@@ -1022,7 +1050,9 @@ export class MediaServer {
   async #config(request, response) {
     if (request.method === 'GET' || request.method === 'HEAD') {
       const config = normalizeConfig(await this.#configStore.get());
-      const payload = { config, defaults: DEFAULT_CONFIG.effects };
+      const injected = this.#getInjectionStatus?.()?.injectorActive;
+      const payload = { config, defaults: DEFAULT_CONFIG.effects, glassQuickStyles: GLASS_QUICK_STYLES,
+        ...(typeof injected === 'boolean' ? { injected } : {}) };
       if (request.method === 'HEAD') {
         response.writeHead(200, {
           'Cache-Control': 'no-store',
@@ -1079,30 +1109,98 @@ export class MediaServer {
         return;
       }
     }
-    const next = mergeConfig(await this.#configStore.get(), patch);
-    const candidates = eligibleProjects(await this.projects(), next);
-    if (patch.selectedId && !(candidates.some((project) => project.id === patch.selectedId))) {
-      json(response, 409, { error: '该壁纸不存在、已隐藏或被内容规则排除' });
-      return;
+    try {
+      json(response, 200, await this.#commitConfig(patch));
+    } catch (error) {
+      if (!error.statusCode) throw error;
+      json(response, error.statusCode, { error: error.message, errorCode: error.errorCode });
     }
-    if (patch.library && !candidates.some((project) => project.id === next.selectedId)) {
-      patch.selectedId = candidates[0]?.id ?? null;
-    }
+  }
 
-    let config;
-    if (typeof this.#configStore.set === 'function') {
-      config = await this.#configStore.set(patch);
-    } else if (typeof this.#configStore.update === 'function') {
-      config = await this.#configStore.update(patch);
-    } else {
+  async #commitConfig(patch, { favoriteOnly = false, requireHostSync = false } = {}) {
+    const save = async (changes, options) => {
+      if (typeof this.#configStore.set === 'function') {
+        const saved = await this.#configStore.set(changes, options);
+        return options?.withSelectionRevision && this.#configStore.selectionRevision === undefined ? { config: saved } : saved;
+      }
       const current = await this.#configStore.get();
-      config = mergeConfig(current, patch);
-      if (typeof this.#configStore.replace === 'function') config = await this.#configStore.replace(config);
+      const merged = mergeConfig(current, changes, DEFAULT_CONFIG, options);
+      let config;
+      if (typeof this.#configStore.update === 'function') {
+        const update = options?.selectedAt === undefined ? changes
+          : { library: { lastUsedAtById: merged.library.lastUsedAtById } };
+        config = await this.#configStore.update(update);
+      } else {
+        config = typeof this.#configStore.replace === 'function' ? await this.#configStore.replace(merged) : merged;
+      }
+      return options?.withSelectionRevision ? { config } : config;
+    };
+    const recordUsage = validProjectId(patch.selectedId);
+    const commit = async () => {
+      const current = await this.#configStore.get();
+      const next = mergeConfig(current, patch);
+      const candidates = eligibleProjects(await this.projects(), next);
+      if (favoriteOnly && !this.#favoriteProjects(candidates, next).some((project) => project.id === patch.selectedId)) {
+        throw Object.assign(new Error('tray_favorite_unavailable'), { statusCode: 409 });
+      }
+      if (patch.selectedId && !candidates.some((project) => project.id === patch.selectedId)) {
+        throw Object.assign(new Error('该壁纸不存在、已隐藏或被内容规则排除'), { statusCode: 409 });
+      }
+      if (patch.library && !candidates.some((project) => project.id === next.selectedId)) {
+        patch.selectedId = candidates[0]?.id ?? null;
+      }
+      const { config, selectionRevision } = await save(patch, { withSelectionRevision: true });
+      if (patch.selectedId !== undefined) this.#playlists.clearPreviewSelection();
+      return { config: normalizeConfig(config), selectionRevision };
+    };
+    // Serialize with managed-asset removal so it cannot race a new selection.
+    const committed = this.#library && (patch.selectedId !== undefined || patch.library)
+      ? await this.#library.mutate(commit) : await commit();
+    let { config } = committed;
+    const sync = await this.#onConfigChange?.(config, patch);
+    const syncFailed = hostSyncFailed(sync);
+    if (recordUsage && !syncFailed) {
+      const usage = await recordSelectionUsage(this.#configStore, patch.selectedId, committed.selectionRevision, save);
+      config = normalizeConfig(usage.config);
     }
-    config = normalizeConfig(config);
-    if (this.#onConfigChange) await this.#onConfigChange(config, patch);
     await this.#playlists.refresh();
-    json(response, 200, { config });
+    if (requireHostSync && syncFailed) throw Object.assign(new Error('tray_playback_unavailable'), { statusCode: 409 });
+    return { config, ...publicHostSync(sync) };
+  }
+
+  #favoriteProjects(projects, config) {
+    const ids = new Set(config.library.favoriteIds);
+    return projects.filter((project) => project.type !== 'application' && ids.has(project.id));
+  }
+
+  async #desktopPlayback(request, response) {
+    try {
+      if (request.method === 'GET') {
+        const config = await this.#configStore.get();
+        const projects = eligibleProjects(await this.projects(), config);
+        const favorites = this.#favoriteProjects(projects, config).slice(0, 15).map((project) => {
+          const { id, title } = publicProject(project, this.basePath);
+          return { id, title };
+        });
+        json(response, 200, { playing: config.effects.playing, favorites });
+        return;
+      }
+      if (request.method !== 'POST') { methodNotAllowed(response, ['GET', 'POST']); return; }
+      const body = await readJsonBody(request, 4096);
+      if (body.action === 'next') {
+        await this.#playlists.next({ allowLibrary: true });
+      } else if (body.action === 'playing' && typeof body.playing === 'boolean') {
+        await this.#commitConfig({ effects: { playing: body.playing } }, { requireHostSync: true });
+      } else if (body.action === 'favorite' && validProjectId(body.id)) {
+        await this.#commitConfig({ selectedId: body.id }, { favoriteOnly: true, requireHostSync: true });
+      } else {
+        json(response, 400, { error: 'tray_playback_invalid' });
+        return;
+      }
+      json(response, 200, { ok: true });
+    } catch (error) {
+      json(response, error.statusCode || 500, { error: /^tray_/.test(error.message) ? error.message : 'tray_playback_unavailable' });
+    }
   }
 
   async #authorPropertyRoute(request, response, encodedId) {
@@ -1232,6 +1330,23 @@ export class MediaServer {
         json(response, 200, { directory: this.#library.directory, busy: this.#library.busy });
         return;
       }
+      if (route === 'api/library/flag') {
+        if (request.method !== 'POST') { methodNotAllowed(response, ['POST']); return; }
+        const { id, flag, enabled } = await readJsonBody(request);
+        if (!validProjectId(id) || !['favorite', 'pinned'].includes(flag) || typeof enabled !== 'boolean') {
+          json(response, 400, { error: '无效的壁纸标记', errorCode: 'library_flag_invalid' }); return;
+        }
+        const field = flag === 'favorite' ? 'favoriteIds' : 'pinnedIds';
+        const ids = await this.#library.mutate(async () => {
+          if (!(await this.projects()).some((project) => projectId(project) === id)) {
+            throw Object.assign(new Error('找不到该壁纸'), { statusCode: 404, errorCode: 'library_flag_missing' });
+          }
+          const config = await this.#configStore.setLibraryFlag(id, field, enabled);
+          return config.library[field];
+        });
+        json(response, 200, { [field]: ids });
+        return;
+      }
       if (route === 'api/library/jobs' && request.method === 'POST') {
         const body = await readJsonBody(request);
         const job = body.kind === 'import' ? this.#library.beginImport(body)
@@ -1289,21 +1404,21 @@ export class MediaServer {
             const candidates = eligibleProjects(projects, { library });
             const selectedId = candidates.some((project) => project.id === config.selectedId)
               ? config.selectedId : candidates[0]?.id ?? null;
-            await this.#configStore.set({ library, selectedId });
+            await this.#configStore.set(selectedId === config.selectedId ? { library } : { library, selectedId });
           });
         } else { json(response, 400, { error: '资源操作无效' }); return; }
         const config = normalizeConfig(await this.#configStore.get());
-        if (this.#onConfigChange) {
-          try { await this.#onConfigChange(config, { library: true }); }
-          catch { json(response, 502, { error: '资源设置已保存，但 Codex 同步失败；请重新应用', saved: true, config }); return; }
-        }
+        let sync;
+        try { sync = await this.#onConfigChange?.(config, { library: true }); }
+        catch { json(response, 502, { error: '资源设置已保存，但 Codex 同步失败；请重新应用', saved: true, config }); return; }
         await this.#playlists.refresh();
-        json(response, 200, { ok: true, config, ...result });
+        json(response, 200, { ok: true, config, ...result, ...publicHostSync(sync) });
         return;
       }
       json(response, 404, { error: '资源接口不存在' });
     } catch (error) {
-      json(response, error.statusCode || 500, { error: error.statusCode ? error.message : '资源操作失败，未覆盖源文件' });
+      json(response, error.statusCode || 500, { error: error.statusCode ? error.message : '资源操作失败，未覆盖源文件',
+        ...(error.errorCode ? { errorCode: error.errorCode } : {}) });
     }
   }
 

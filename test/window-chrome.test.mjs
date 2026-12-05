@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { rendererImports, rendererSource } from "../test-support/desktop-ui.mjs";
 
 const read = name => readFile(new URL(`../${name}`, import.meta.url), "utf8");
 let chrome;
@@ -52,7 +53,6 @@ test("preload exposes an enum-only theme invocation, not window commands or ipcR
 });
 
 async function rendererFixture({ saved = "dark", rejectTheme = false, themeResponse } = {}) {
-  const source = await read("src/renderer/renderer-desktop.mjs");
   const calls = [], listeners = {}, storage = new Map([["cwb.workbench.theme", saved]]);
   const connection = { textContent: "", dataset: {} }, titlebar = { hidden: true };
   const frame = { src: "", contentWindow: { postMessage() {} } };
@@ -70,7 +70,7 @@ async function rendererFixture({ saved = "dark", rejectTheme = false, themeRespo
   };
   const window = { cwbDesktop: api, localStorage: { getItem: key => storage.get(key), setItem: (k, v) => storage.set(k, v) },
     addEventListener: (name, handler) => { listeners[name] = handler; }, setTimeout, clearTimeout };
-  runInNewContext(source, { window, document, URL }); await turn();
+  runInNewContext(rendererSource, { window, document, URL, ...rendererImports }); await turn();
   const emit = (theme, origin = "http://127.0.0.1:43210", from = frame.contentWindow) => listeners.message({
     data: { channel: "cwb-control", type: "workbench-theme", theme }, origin, source: from,
   });

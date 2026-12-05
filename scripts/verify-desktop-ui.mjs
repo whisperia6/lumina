@@ -129,7 +129,7 @@ try {
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline) {
       const status = document.querySelector('#desktopApplyStatus')?.textContent.trim() || '';
-      if (status.includes('1024 到 65535')) {
+      if (status.includes('1024 到 65535') || status.includes('1024 and 65535')) {
         return {
           status,
           tone: document.querySelector('#desktopApplyStatus')?.dataset.tone,
@@ -146,7 +146,7 @@ try {
     const deadline = Date.now() + 10000;
     while (Date.now() < deadline) {
       const status = document.querySelector('#desktopApplyStatus')?.textContent.trim() || '';
-      if (status.startsWith('已发现')) {
+      if (status.startsWith('已发现') || status.startsWith('Available targets found:')) {
         return {
           status,
           tone: document.querySelector('#desktopApplyStatus')?.dataset.tone,

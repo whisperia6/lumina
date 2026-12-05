@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, open, opendir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { videoIdentity } from './video-stream.mjs';
+import { canonicalManagedDirectory, sameManagedPath as same } from './managed-directory.mjs';
 
 export const CACHE_LIMITS = Object.freeze({ files: 4096, scannedFiles: 16384, journalBytes: 1024 * 1024, chunkBytes: 256 * 1024, jobs: 24 });
 const marker = '.cwb-cache.json';
 const known = { video: /^[a-f0-9]{64}\.(mp4|json)$/, thumbnails: /^[a-f0-9]{64}\.(jpg|png)$/ };
 const fail = (message, statusCode = 409) => Object.assign(Error(message), { statusCode });
-const same = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+const unsafeDirectory = () => fail('cache_unsafe_directory');
 const inside = (a, b) => { const rel = path.relative(a, b); return !rel || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)); };
 const validPath = p => typeof p === 'string' && p.length <= 4096 && !p.includes('\0') && path.isAbsolute(p);
 function knownFile(relative) {
@@ -80,10 +81,7 @@ export class ManagedCache {
   }
   async #root(directory, create = false) {
     if (!validPath(directory)) throw fail('cache_invalid_directory');
-    const resolved = path.resolve(directory);
-    if (create) await mkdir(resolved, { recursive: true });
-    const info = await lstat(resolved), actual = await realpath(resolved);
-    if (!info.isDirectory() || info.isSymbolicLink() || !same(resolved, actual)) throw fail('cache_unsafe_directory');
+    const actual = await canonicalManagedDirectory(directory, unsafeDirectory, { create, recursive: true });
     const file = path.join(actual, marker);
     let data;
     try { data = await readCacheJson(file, 4096); }
@@ -146,7 +144,8 @@ export class ManagedCache {
   }
   async resume() {
     await this.init(); if (!this.#recovery) throw fail('cache_recovery_unavailable');
-    if (!same(this.#actual(), this.#recovery.source) && !same(this.#actual(), this.#recovery.destination)) throw fail('cache_recovery_state_changed');
+    const actual = await this.#root(this.#actual());
+    if (!same(actual, this.#recovery.source) && !same(actual, this.#recovery.destination)) throw fail('cache_recovery_state_changed');
     const journal = this.#recovery, job = this.#new(path.dirname(journal.destination), journal.id);
     this.#task = this.#run(job, journal); return this.job(job.id);
   }
@@ -200,7 +199,7 @@ export class ManagedCache {
     try {
       await this.init(); const signal = job.controller.signal; signal.throwIfAborted(); job.status = 'running';
       const source = await this.#root(resume?.source ?? this.#actual());
-      const parent = await realpath(job.parent), destination = path.join(parent, 'CodexWallpaperBridge-cache');
+      const parent = await canonicalManagedDirectory(job.parent, unsafeDirectory), destination = path.join(parent, 'CodexWallpaperBridge-cache');
       if (same(source, destination)) { job.result = { unchanged: true, sourceRetained: true, copied: 0 }; job.status = 'completed'; return; }
       if (inside(source, destination) || inside(destination, source)) throw fail('cache_nested_directory');
       await this.#root(destination, true);

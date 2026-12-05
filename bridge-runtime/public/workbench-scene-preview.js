@@ -332,7 +332,8 @@ var cwbScenePreview = (() => {
       }
       if (message?.source !== (isWeb ? "cwb-web" : "cwb-scene") || message.channel !== descriptor.channel || !Number.isSafeInteger(message.sequence) || message.sequence <= sequence || !["loading", isWeb ? "renderable" : "ready", "failed", "released"].includes(message.phase)) return;
       const readyPhase = message.phase === (isWeb ? "renderable" : "ready");
-      if (readyPhase && (![message.width, message.height].every((n) => Number.isInteger(n) && n > 0 && n <= 4096) || (isWeb ? !Number.isSafeInteger(message.paintFrames) || message.paintFrames < 2 : !Number.isSafeInteger(message.draws) || message.draws <= 0 || !Number.isInteger(message.layers) || message.layers <= 0))) return;
+      const maxDimension = 16384;
+      if (readyPhase && (![message.width, message.height].every((n) => Number.isInteger(n) && n > 0 && n <= maxDimension) || (isWeb ? !Number.isSafeInteger(message.paintFrames) || message.paintFrames < 2 : !Number.isSafeInteger(message.draws) || message.draws <= 0 || !Number.isInteger(message.layers) || message.layers <= 0))) return;
       sequence = message.sequence;
       lastMessage = Date.now();
       if (message.phase === "failed" || message.phase === "released") {

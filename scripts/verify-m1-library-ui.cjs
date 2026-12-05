@@ -114,7 +114,7 @@ async function main() {
   });
   await step('Duplicate bytes do not add a second resource', async () => {
     await setFiles(win, [pngPath]);
-    await wait(win, `document.querySelector('#assetTaskText').textContent.includes('fixture.png') && document.querySelector('#assetTaskText').textContent.includes('completed') && !document.querySelector('#importWallpapersButton').disabled`);
+    await wait(win, `document.querySelector('#assetTaskText').textContent.includes('fixture.png') && document.querySelector('#assetTaskText').textContent.endsWith(cwbWorkbenchI18n.t('completed')) && !document.querySelector('#importWallpapersButton').disabled`);
     assert.equal(store.get().library.assets.length, 2);
   });
   const imageId = store.get().library.assets.find((asset) => asset.fileName.endsWith('.png')).id;
@@ -166,7 +166,7 @@ async function main() {
     await click(win, '#migrateLibraryButton');
     await wait(win, `document.querySelector('#libraryConfirmDialog').open`);
     await click(win, '#libraryConfirmAcceptButton');
-    await wait(win, `document.querySelector('#assetTaskText').textContent.includes('资源目录迁移') && document.querySelector('#assetTaskText').textContent.includes('completed') && !document.querySelector('#importWallpapersButton').disabled`);
+    await wait(win, `document.querySelector('#assetTaskText').textContent.includes(cwbWorkbenchI18n.t('libraryMigration')) && document.querySelector('#assetTaskText').textContent.endsWith(cwbWorkbenchI18n.t('completed')) && !document.querySelector('#importWallpapersButton').disabled`);
     assert.equal(store.get().library.directory, path.join(parent, 'CodexWallpaperBridge-library'));
     for (const asset of store.get().library.assets) {
       assert.equal((await fs.stat(path.join(store.get().library.directory, asset.fileName))).size, asset.size);
@@ -205,7 +205,7 @@ async function main() {
     const videoPath = path.join(runRoot, 'fixture-video.mp4');
     await fs.copyFile(candidates[0].project.mediaPath, videoPath);
     await setFiles(win, [videoPath]);
-    await wait(win, `document.querySelectorAll('.wallpaper-card').length===2 && document.querySelector('#assetTaskText').textContent.includes('fixture-video.mp4') && document.querySelector('#assetTaskText').textContent.includes('completed') && !document.querySelector('#importWallpapersButton').disabled`, 30_000);
+    await wait(win, `document.querySelectorAll('.wallpaper-card').length===2 && document.querySelector('#assetTaskText').textContent.includes('fixture-video.mp4') && document.querySelector('#assetTaskText').textContent.endsWith(cwbWorkbenchI18n.t('completed')) && !document.querySelector('#importWallpapersButton').disabled`, 30_000);
     const video = store.get().library.assets.find((asset) => asset.type === 'video');
     assert.ok(video);
     assert.equal(video.size, candidates[0].size);

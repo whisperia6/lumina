@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeLibrary } from './library-policy.mjs';
+import { MAX_LIBRARY_ITEMS, normalizeLibrary, validProjectId } from './library-policy.mjs';
 import { DEFAULT_PLAYLISTS, normalizePlaylists } from './playlists.mjs';
 import { AUTHOR_STATE_LIMITS, normalizeSavedAuthorProperties, updateSavedAuthorProperties } from './author-property-state.mjs';
 import { DEFAULT_GLASS_EFFECTS, normalizeLiquidGlass } from './liquid-glass.mjs';
@@ -22,6 +22,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   library: Object.freeze({
     directory: null, assets: Object.freeze([]), hiddenIds: Object.freeze([]),
     ratings: Object.freeze({}), allowedRatings: Object.freeze(['everyone', 'pg13', 'mature', 'unrated']),
+    favoriteIds: Object.freeze([]), pinnedIds: Object.freeze([]), lastUsedAtById: Object.freeze({}),
   }),
   effects: Object.freeze({
     brightness: 72,
@@ -178,7 +179,7 @@ export function normalizeConfig(input = {}, defaults = DEFAULT_CONFIG) {
 }
 
 /** Merge the supported patch keys while retaining omitted effect values. */
-export function mergeConfig(current, patch, defaults = DEFAULT_CONFIG) {
+export function mergeConfig(current, patch, defaults = DEFAULT_CONFIG, { selectedAt } = {}) {
   const before = normalizeConfig(current, defaults);
   const value = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
   const patchEffects = value.effects && typeof value.effects === 'object' && !Array.isArray(value.effects)
@@ -210,6 +211,9 @@ export function mergeConfig(current, patch, defaults = DEFAULT_CONFIG) {
       ...patchEffects,
     },
   };
+  if (selectedAt !== undefined && validProjectId(next.selectedId)) {
+    next.library.lastUsedAtById = { ...before.library.lastUsedAtById, [next.selectedId]: selectedAt };
+  }
   return normalizeConfig(next, defaults);
 }
 
@@ -220,6 +224,20 @@ export function defaultConfigPath({ platform = process.platform, env = process.e
   return path.join(base, 'CodexWallpaperBridge', 'config.json');
 }
 
+export async function recordSelectionUsage(store, selectedId, selectionRevision, save = (patch, options) => store.set(patch, options)) {
+  const current = await store.get();
+  if (store.selectionRevision !== selectionRevision || current.selectedId !== selectedId) {
+    return { config: current, recorded: false };
+  }
+  try {
+    const config = await save({}, { ifSelectionRevision: selectionRevision, selectedAt: Date.now(), advanceRevision: false });
+    return { config, recorded: true };
+  } catch (error) {
+    if (error.statusCode !== 409 || store.selectionRevision === selectionRevision) throw error;
+    return { config: await store.get(), recorded: false };
+  }
+}
+
 export class ConfigStore {
   #filePath;
   #defaults;
@@ -228,6 +246,7 @@ export class ConfigStore {
   #loadError = null;
   #legacySnapshot = null;
   #revision = 0;
+  #selectionRevision = 0;
   #authorRevisionBase = 0;
   #authorRevisions = new Map();
 
@@ -242,6 +261,7 @@ export class ConfigStore {
   }
 
   get revision() { return this.#revision; }
+  get selectionRevision() { return this.#selectionRevision; }
 
   /** Author CAS is per wallpaper, independent of selection/effect saves. */
   authorPropertiesRevision(id) { return this.#authorRevisions.get(id) ?? this.#authorRevisionBase; }
@@ -252,6 +272,7 @@ export class ConfigStore {
   }
 
   async #load() {
+    const previousId = this.#config.selectedId;
     this.#loadError = null;
     this.#legacySnapshot = null;
     try {
@@ -284,6 +305,7 @@ export class ConfigStore {
       this.#config = clone(this.#defaults);
     }
     this.#revision++;
+    if (this.#config.selectedId !== previousId) this.#selectionRevision++;
     this.#authorRevisions.clear(); this.#authorRevisionBase = this.#revision;
     return this.get();
   }
@@ -293,18 +315,36 @@ export class ConfigStore {
     return clone(this.#config);
   }
 
-  async set(patch, { ifRevision } = {}) {
+  async set(patch, { ifRevision, ifSelectionRevision, selectedAt, advanceRevision = true, withSelectionRevision = false } = {}) {
     const snapshot = clone(patch);
     return this.#enqueue(() => {
-      if (ifRevision !== undefined && ifRevision !== this.#revision) {
+      if ((ifRevision !== undefined && ifRevision !== this.#revision)
+        || (ifSelectionRevision !== undefined && ifSelectionRevision !== this.#selectionRevision)) {
         throw Object.assign(new Error('配置已更新，忽略过期媒体反馈'), { statusCode: 409 });
       }
-      return mergeConfig(this.#config, snapshot, this.#defaults);
-    });
+      return mergeConfig(this.#config, snapshot, this.#defaults, { selectedAt });
+    }, null, { advanceRevision, withSelectionRevision,
+      explicitSelection: snapshot?.selectedId !== undefined || snapshot?.wallpaperId !== undefined });
   }
 
   async update(patch) {
     return this.set(patch);
+  }
+
+  setLibraryFlag(id, field, enabled) {
+    return this.#enqueue(() => {
+      if (!validProjectId(id) || !['favoriteIds', 'pinnedIds'].includes(field) || typeof enabled !== 'boolean') {
+        throw Object.assign(new Error('无效的壁纸标记'), { statusCode: 400, errorCode: 'library_flag_invalid' });
+      }
+      const { library } = this.#config;
+      const ids = new Set(library[field]);
+      if (enabled && !ids.has(id) && ids.size === MAX_LIBRARY_ITEMS) {
+        throw Object.assign(new Error('壁纸标记已达到上限'), { statusCode: 409, errorCode: 'library_flag_limit' });
+      }
+      if (enabled) ids.add(id);
+      else ids.delete(id);
+      return { ...this.#config, library: { ...library, [field]: [...ids] } };
+    }, null, { advanceRevision: false });
   }
 
   setAuthorProperties(id, values, { ifRevision } = {}) {
@@ -330,13 +370,18 @@ export class ConfigStore {
    * Commit in-memory state only after the disk write succeeds. Queue merging
    * against committed state keeps concurrent patches from losing each other.
    */
-  #enqueue(nextConfig, authorId = null) {
+  #enqueue(nextConfig, authorId = null, { advanceRevision = true, withSelectionRevision = false, explicitSelection = false } = {}) {
     return this.#queue(async () => {
       if (this.#loadError) throw this.#loadError;
       const before = this.#config;
       const next = nextConfig();
       await this.#persist(next);
       this.#config = next;
+      if (explicitSelection || next.selectedId !== before.selectedId) this.#selectionRevision++;
+      const config = this.get();
+      const result = withSelectionRevision ? { config, selectionRevision: this.#selectionRevision } : config;
+      // Library bookkeeping must not invalidate a pending playback receipt.
+      if (!advanceRevision) return result;
       this.#revision++;
       const ids = new Set([...Object.keys(before.authorProperties), ...Object.keys(next.authorProperties)]);
       if (authorId !== null) ids.add(authorId);
@@ -349,7 +394,7 @@ export class ConfigStore {
         }
         this.#authorRevisions.set(id, this.#revision);
       }
-      return this.get();
+      return result;
     });
   }
 

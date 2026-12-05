@@ -233,5 +233,8 @@ export function createPreviewSession({
       sealed = true;
       return enqueue(releaseOwned);
     },
+    reopen() {
+      sealed = false;
+    },
   };
 }

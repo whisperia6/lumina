@@ -138,6 +138,8 @@ await Promise.all([
   ),
   minifyAsset(path.join(bridgeRoot, "public", "workbench-theme.js"),
     path.join(distRoot, "bridge-runtime", "public", "workbench-theme.js"), "js"),
+  minifyAsset(path.join(bridgeRoot, "public", "workbench-i18n.js"),
+    path.join(distRoot, "bridge-runtime", "public", "workbench-i18n.js"), "js"),
   minifyAsset(
     path.join(bridgeRoot, "public", "cwb-web-bridge.js"),
     path.join(distRoot, "bridge-runtime", "public", "cwb-web-bridge.js"),

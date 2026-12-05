@@ -190,7 +190,7 @@ async function run() {
     await writeFile(path.join(root, 'target.json'), JSON.stringify({ ...sentinel, port: hostPort,
       profile: path.join(root, 'sentinel-profile') }), { flag: 'wx' });
     await mkdir(path.join(root, 'desktop-user-data')); await mkdir(path.join(root, 'bridge-state', 'CodexWallpaperBridge'), { recursive: true });
-    await writeFile(path.join(root, 'desktop-user-data', 'settings.json'), JSON.stringify({ manualExecutables: [], selectedId: null, port: hostPort, adaptive: true }), { flag: 'wx' });
+    await writeFile(path.join(root, 'desktop-user-data', 'settings.json'), JSON.stringify({ manualExecutables: [], selectedId: null, port: hostPort, adaptive: true, locale: 'zh-CN' }), { flag: 'wx' });
     await writeFile(path.join(root, 'bridge-state', 'CodexWallpaperBridge', 'config.json'), JSON.stringify({ schemaVersion: 4,
       selectedId: ids[0], library: { hiddenIds: [...policy.EXCLUDED_M2_TEST_IDS] }, effects: { brightness: 100, saturation: 100,
         contrast: 100, darkness: 0, blur: 0, audioEnabled: false, playing: true, fit: 'cover', transition: 'fade', transitionDurationMs: 300 } }), { flag: 'wx' });
@@ -218,6 +218,7 @@ async function run() {
     const frame = await until(async () => (await json(desktopPort, '/json/list')).find(t => t.type === 'iframe' && t.url === bridgeUrl));
     control = await connect(frame, desktopPort);
     await until(() => control.evaluate('document.documentElement.dataset.cwbDesktopEmbedded === "true"'));
+    assert.equal(await control.evaluate('document.documentElement.lang'), 'zh-CN');
     runtime = JSON.parse(await readFile(path.join(root, 'bridge-state', 'CodexWallpaperBridge', 'runtime.json'), 'utf8'));
     assert.equal(runtime.injectorActive, false); report.utilityPid = runtime.pid;
     utilityIdentity = await processIdentity(runtime.pid); report.utilityIdentity = utilityIdentity;
@@ -263,6 +264,7 @@ async function run() {
     await until(async () => (await api('config')).config.effects.brightness !== brightnessBefore);
     assert.equal((await api('author-properties/' + ids[1])).revision, state.revision);
     const boolValue = !state.values[boolKey];
+    await click('[data-settings-tab-trigger="author"]');
     await click(boolSelector);
     await until(async () => (await api('author-properties/' + ids[1])).values[boolKey] === boolValue);
     await until(() => control.evaluate(`document.querySelector(${JSON.stringify(boolSelector)})?.disabled === false
