@@ -110,7 +110,12 @@ app.whenReady().then(async () => {
     assert.equal(store.get().selectedId, 'p67');
     assert.equal(store.get().library.lastUsedAtById.p64, undefined);
 
+    window.webContents.debugger.attach();
+    await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
     await window.loadURL(url.href);
+    assert.equal(await evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches), true);
     await evaluate(installHelpers);
     assert.deepEqual(await evaluate(async () => {
       const { $, ids, wait } = window.wave2;
@@ -142,6 +147,7 @@ app.whenReady().then(async () => {
             assert.deepEqual(result.readouts, [`${expected.glassOpacity}%`, `${expected.glassBlur}px`,
               `${expected.glassBorderOpacity}%`, `${expected.glassSaturation}%`], context);
             assert.equal(result.visibility, 'visible', context);
+            assert.equal(result.transitionDuration, '0s', context);
             assert.match(result.backdrop, new RegExp(`blur\\(${expected.glassBlur}px\\) saturate\\(${expected.glassSaturation / 100}\\)`));
             assert.ok(result.swatch.endsWith(` · ${expected.glassBlur}px`), context);
             assert.equal(changes.length, before + 1, context);
@@ -250,6 +256,7 @@ async function applyStyle(name, keys) {
     pressed: $$('[data-glass-style][aria-pressed="true"]').map(node => node.dataset.glassStyle),
     tint: $('input[name="glassTintSelect"]:checked').value,
     readouts: $$('[data-glass-value]').map(output => output.value),
-    visibility: swatch.visibility, backdrop: swatch.backdropFilter, swatch: $('#glassSwatchStatus').value,
+    visibility: swatch.visibility, transitionDuration: swatch.transitionDuration,
+    backdrop: swatch.backdropFilter, swatch: $('#glassSwatchStatus').value,
   };
 }
